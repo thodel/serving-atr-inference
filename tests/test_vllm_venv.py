@@ -120,13 +120,15 @@ def test_only_the_models_vllm_011_cannot_load_use_the_second_vllm():
     (training-atr-models#83). A model appearing here for any other reason is the
     side effect this test exists to catch.
 
-    ladder-med-qwen35-9b-v2 (agentic_historian#903) is here for the first reason:
-    a Qwen/Qwen3.5-9B LoRA, which vLLM 0.11 cannot load.
+    ladder-med-qwen35-9b-v2 and qwen3.5-4b-german-kurrent-xvi-xix-line-v2
+    (agentic_historian#903) are here for the first reason: Qwen/Qwen3.5-9B and
+    -4B LoRAs, which vLLM 0.11 cannot load.
     """
     registry = load_registry(REPO_ROOT / "config" / "models.yaml")
     on_next = sorted(s.id for s in registry.all() if s.vllm_venv == "vllm-next")
     assert on_next == ["gemma4-12b-german-xix-v1", "gemma4-e4b-german-xix-v1",
                        "ladder-med-qwen35-9b-v2",
+                       "qwen3.5-4b-german-kurrent-xvi-xix-line-v2",
                        "qwen3.5-4b-german-kurrent-xvi-xix-page-v1",
                        "qwen3.5-4b-german-xix-v2"]
 
