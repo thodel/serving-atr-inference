@@ -561,6 +561,14 @@ multipart `image` field.
 | `POST /recognize` | full `RecognitionResult` (`text`, per-line `lines[]`, `segmented_by`, `timing_ms`, `version`) | Full-page transcription with per-line detail. |
 | `POST /segment` | `{lines: [{order, bbox, baseline, …}], segmented_by, segmentation_id}` | Baselines/polygons only (kraken) — for client-side orchestration. |
 
+**Confidence per line.** kraken gives its mean character confidence. TrOCR and a
+line-level VLM give the **mean probability of the tokens they generated** for the
+line (TrOCR from its beam scores, a VLM from vLLM's `logprobs`); the page's
+`confidence` is the mean over its lines. A page-level VLM and party give none
+(`null`). Each number is its model's own: compare two readings by it only when the
+same `model` made both (escriptorium#32). Whether it tracks a line's error is a
+measurement still to be made, not something the number promises.
+
 ### Full-page TrOCR — auto-segment (the supported path)
 
 TrOCR models are **line-level**, but you do **not** segment yourself. Pass a

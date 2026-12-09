@@ -166,9 +166,9 @@ async def _recognize_trocr_page(request: Request, raw: bytes, filename: str,
     as kraken reads them (agentic_historian#903)."""
     tro = _engine_client(request, "trocr")
 
-    async def _trocr_line(line_img: bytes, line_ct: str) -> str:
+    async def _trocr_line(line_img: bytes, line_ct: str) -> tuple[str, float | None]:
         res = await tro.recognize(line_img, "line.png", line_ct, model=trocr_ref)
-        return res.text
+        return res.text, res.confidence
 
     return await recognize_lines(
         raw, filename, ctype, model, "trocr", _kraken_client(request), _trocr_line,
@@ -1185,8 +1185,8 @@ async def recognize(
                     )
                 )
 
-            async def _vllm_line(line_img: bytes, line_ct: str) -> str:
-                return await vclient.transcribe_image(
+            async def _vllm_line(line_img: bytes, line_ct: str) -> tuple[str, float | None]:
+                return await vclient.transcribe_image_scored(
                     spec.id, line_img, line_ct, spec.prompt, max_tokens
                 )
 

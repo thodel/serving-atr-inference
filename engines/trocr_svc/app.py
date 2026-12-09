@@ -1,6 +1,7 @@
 """
 ATR TrOCR Engine — FastAPI service for medieval/Kurrent/Latin OCR via TrOCR.
 """
+import math
 import os
 import socket
 import threading
@@ -123,12 +124,47 @@ def _resolve_model(hf_repo: str) -> tuple[VisionEncoderDecoderModel, Any]:
 
 def _run_recognition(
     model: VisionEncoderDecoderModel, processor: Any, image: Image.Image
-) -> str:
-    """Run OCR on a single PIL Image, returns transcribed text."""
+) -> tuple[str, float | None]:
+    """Run OCR on a single PIL Image: ``(text, confidence)``.
+
+    The confidence is the mean probability of the tokens generated for the
+    text (escriptorium#32), from the scores ``generate`` keeps when asked. This
+    service used to answer a fixed 0.95 for every line, which the gateway then
+    dropped: a number that never changes is no confidence at all.
+    """
     inputs = processor(images=image, return_tensors="pt")
     inputs = {k: v.cuda() if torch.cuda.is_available() else v for k, v in inputs.items()}
-    outputs = model.generate(**inputs)
-    return processor.batch_decode(outputs, skip_special_tokens=True)[0]
+    outputs = model.generate(**inputs, output_scores=True, return_dict_in_generate=True)
+    text = processor.batch_decode(outputs.sequences, skip_special_tokens=True)[0]
+    return text, _confidence(model, processor, outputs)
+
+
+def _confidence(model: Any, processor: Any, outputs: Any) -> float | None:
+    """Mean ``exp(logprob)`` over the text's tokens, or ``None``.
+
+    With beam search (the dh-unibe models use 4 beams) each step's scores
+    belong to the beam that was live then; ``beam_indices`` follows the winning
+    sequence back through them, and the scores are already log-probabilities.
+    Greedy decoding keeps raw logits, which need normalising. Special tokens
+    (start, end, padding) are not text and are left out, so a one-word line is
+    judged by its word, not by how sure the model was that it ended.
+
+    Never raises: a confidence that cannot be computed is ``None``, and the line
+    keeps its text.
+    """
+    try:
+        beams = getattr(outputs, "beam_indices", None)
+        scores = model.compute_transition_scores(
+            outputs.sequences, outputs.scores, beams, normalize_logits=beams is None)
+        row = scores[0].tolist()
+        tokens = outputs.sequences[0, 1:1 + len(row)].tolist()
+        special = set(getattr(processor.tokenizer, "all_special_ids", []) or [])
+        probs = [math.exp(lp) for tok, lp in zip(tokens, row)
+                 if tok not in special and math.isfinite(lp)]
+    except Exception as exc:  # noqa: BLE001 - the text stands without a number
+        logger.warning("no confidence for this line: {}", exc)
+        return None
+    return sum(probs) / len(probs) if probs else None
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +201,7 @@ class Line(BaseModel):
     baseline: BBox
     polygon: list[list[int]]
     text: str
-    confidence: float
+    confidence: float | None
 
 
 class SegmentResponse(BaseModel):
@@ -200,12 +236,12 @@ async def segment(file: UploadFile = File(...)):
 
 class RecognitionResult(BaseModel):
     text: str
-    confidence: float
+    confidence: float | None
     model: str
     lines: list[Line]
 
 
-def _recognize_one(model_id: str, image: Image.Image) -> str:
+def _recognize_one(model_id: str, image: Image.Image) -> tuple[str, float | None]:
     """Synchronous single-image inference. Runs on the threadpool so it never
     blocks the ASGI event loop — a blocking call in an ``async def`` handler
     serialises every request on that loop, which is the whole bug in #95.
@@ -239,17 +275,17 @@ async def recognize(
     logger.info(f"/recognize: running inference with model={model}")
     # run_in_threadpool moves _recognize_one to a thread, so the event loop is
     # free to handle other requests while the GPU works (#95, step 1).
-    text = await run_in_threadpool(_recognize_one, source, image)
+    text, confidence = await run_in_threadpool(_recognize_one, source, image)
 
     line = Line(
         baseline=BBox(x0=0, y0=0, x1=0, y1=0),
         polygon=[[0, 0], [0, 0], [0, 0], [0, 0]],
         text=text,
-        confidence=0.95,
+        confidence=confidence,
     )
     return RecognitionResult(
         text=text,
-        confidence=0.95,
+        confidence=confidence,
         model=model,
         lines=[line],
     )

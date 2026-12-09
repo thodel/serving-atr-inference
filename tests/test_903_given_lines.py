@@ -161,6 +161,9 @@ class _Vllm:
     async def transcribe_image_detail(self, model, image, content_type, prompt, max_tokens):
         return await self.transcribe_image(model, image, content_type, prompt, max_tokens), "stop"
 
+    async def transcribe_image_scored(self, model, image, content_type, prompt, max_tokens):
+        return await self.transcribe_image(model, image, content_type, prompt, max_tokens), None
+
 
 def _app():
     app = create_app(Settings(api_key=KEY, party_second_opinion=False))

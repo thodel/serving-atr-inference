@@ -249,6 +249,33 @@ class VllmClient:
         choice = data["choices"][0]
         return choice["message"]["content"], choice.get("finish_reason")
 
+    async def transcribe_image_scored(
+        self, model: str, image: bytes, content_type: str, prompt: str | None, max_tokens: int
+    ) -> tuple[str, float | None]:
+        """``(text, confidence)`` for one line image (escriptorium#32).
+
+        Asks vLLM for the logprob of each generated token and gives their mean
+        probability (:func:`atr_serving.pipeline.mean_token_probability`). A
+        server that sends no logprobs gives ``None``: the text is still the
+        reading, there is just no number for it.
+        """
+        from atr_serving.pipeline import mean_token_probability
+
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "user", "content": build_image_content(image, content_type, prompt)}
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "logprobs": True,
+        }
+        data = await self.chat(payload)
+        choice = data["choices"][0]
+        tokens = ((choice.get("logprobs") or {}).get("content")) or []
+        return (choice["message"]["content"],
+                mean_token_probability(t.get("logprob") for t in tokens))
+
     async def transcribe_image(
         self, model: str, image: bytes, content_type: str, prompt: str | None, max_tokens: int
     ) -> str:

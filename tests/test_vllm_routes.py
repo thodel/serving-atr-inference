@@ -42,6 +42,9 @@ class FakeVllmClient:
         )
         return text
 
+    async def transcribe_image_scored(self, model, image, content_type, prompt, max_tokens):
+        return await self.transcribe_image(model, image, content_type, prompt, max_tokens), 0.8
+
     async def chat(self, payload) -> dict:
         return {"id": "cmpl-1", "model": payload["model"],
                 "choices": [{"message": {"role": "assistant", "content": "ok"}}]}
@@ -90,6 +93,9 @@ def test_recognize_line_vllm_segments_and_assembles(client: TestClient):
     assert body["segmented_by"] == "kraken-blla"
     assert len(body["lines"]) == 2  # one per segmented line
     assert body["text"] == "line[lightonocr-catmus-caroline]\nline[lightonocr-catmus-caroline]"
+    # each line carries the model's own number (escriptorium#32), the page their mean
+    assert [ln["confidence"] for ln in body["lines"]] == [0.8, 0.8]
+    assert body["confidence"] == pytest.approx(0.8)
 
 
 def test_chat_completions_passthrough(client: TestClient):
