@@ -78,7 +78,7 @@ def test_health_answers_while_a_line_is_being_recognised(trocr, monkeypatch):
         started.set()
         if not release.wait(5):
             raise AssertionError("inference was never released: the loop was held")
-        return "text"
+        return "text", 0.9
 
     monkeypatch.setattr(trocr, "_run_recognition", inference)
     model = trocr.TROCR_MODELS[0]
@@ -113,7 +113,7 @@ def test_one_inference_at_a_time_and_each_line_gets_its_own_model(trocr, monkeyp
         time.sleep(0.05)
         with counter:
             in_flight -= 1
-        return f"read by {model}"
+        return f"read by {model}", 0.9
 
     monkeypatch.setattr(trocr, "_run_recognition", inference)
     first, second = trocr.TROCR_MODELS[0], trocr.TROCR_MODELS[1]

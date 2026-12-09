@@ -105,6 +105,9 @@ class _Vllm:
     async def transcribe_image_detail(self, model, image, content_type, prompt, max_tokens):
         return await self.transcribe_image(model, image, content_type, prompt, max_tokens), "stop"
 
+    async def transcribe_image_scored(self, model, image, content_type, prompt, max_tokens):
+        return await self.transcribe_image(model, image, content_type, prompt, max_tokens), None
+
 
 class _Kraken:
     async def segment(self, image, filename, content_type, mode="baseline"):

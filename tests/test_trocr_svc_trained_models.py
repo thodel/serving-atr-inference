@@ -52,7 +52,7 @@ def _load(monkeypatch, owners: str | None = None):
     module.loaded = []
     monkeypatch.setattr(module, "_resolve_model",
                         lambda source: module.loaded.append(source) or (source, object()))
-    monkeypatch.setattr(module, "_run_recognition", lambda model, processor, image: "text")
+    monkeypatch.setattr(module, "_run_recognition", lambda model, processor, image: ("text", 0.9))
     return module
 
 

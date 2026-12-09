@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import asyncio
+import math
 import time
 from typing import Awaitable, Callable
 
@@ -22,8 +23,38 @@ from atr_serving.image_io import decode_image, encode_png, fit_pixel_budget
 from atr_serving.seam import VLM_PIXEL_BUDGET
 from atr_serving.segcache import segmentation_id
 
-# async (line_image_bytes, content_type) -> recognized text
-RecognizeLine = Callable[[bytes, str], Awaitable[str]]
+#: What reading one line gives: its text, or its text and a confidence.
+#:
+#: The confidence is the **mean probability of the tokens the model generated**
+#: for the line (escriptorium#32): TrOCR's from its beam scores, a line VLM's
+#: from vLLM's logprobs. ``None`` where the backend gives none. It is the
+#: model's own number and says nothing about another model's: two readings of a
+#: line are comparable by it only when the same model made both, which is the
+#: rule eScriptorium's combination applies (by ``model``).
+LineReading = str | tuple[str, float | None]
+
+# async (line_image_bytes, content_type) -> LineReading
+RecognizeLine = Callable[[bytes, str], Awaitable[LineReading]]
+
+
+def mean_token_probability(logprobs) -> float | None:
+    """The arithmetic mean of ``exp(logprob)`` over generated tokens.
+
+    Arithmetic, like kraken's mean character confidence, so the scale is the
+    familiar one (0..1, a sure line near 1). Tokens without a finite logprob are
+    left out; no tokens at all is ``None``, not 0 — an empty reading is not a
+    reading the model was sure was wrong.
+    """
+    probs = [math.exp(lp) for lp in logprobs
+             if lp is not None and math.isfinite(lp)]
+    return sum(probs) / len(probs) if probs else None
+
+
+def _split_reading(reading: LineReading) -> tuple[str, float | None]:
+    if isinstance(reading, tuple):
+        text, confidence = reading
+        return text, confidence
+    return reading, None
 
 
 def _bbox_from_line(ln: Line, w: int, h: int) -> tuple[int, int, int, int] | None:
@@ -406,26 +437,29 @@ async def recognize_lines(
 
     sem = asyncio.Semaphore(max(1, int(concurrency)))
 
-    async def _one(idx: int, ln, png: bytes | None) -> tuple[int, object, str]:
+    async def _one(idx: int, ln, png: bytes | None) -> tuple[int, object, str, float | None]:
         if png is None:          # a given line with nothing to crop
-            return idx, ln, ""
+            return idx, ln, "", None
         async with sem:
-            return idx, ln, await recognize_line(png, "image/png")
+            return (idx, ln, *_split_reading(await recognize_line(png, "image/png")))
 
     done = await asyncio.gather(*(_one(i, ln, png) for i, ln, png in crops))
 
     out_lines: list[Line] = []
     texts: list[str] = []
-    for position, (_idx, ln, txt) in enumerate(sorted(done, key=lambda r: r[0])):
+    confidences: list[float] = []
+    for position, (_idx, ln, txt, conf) in enumerate(sorted(done, key=lambda r: r[0])):
         # ``order`` is the position in the **reading** order, not the index the
         # segmenter happened to emit. Keeping the segmenter's number here would
         # leave a consumer that sorts by ``order`` — the obvious thing to do with
         # a field of that name — reconstructing exactly the sequence this
         # function exists to replace.
         out_lines.append(Line(order=position, bbox=ln.bbox, baseline=ln.baseline,
-                              text=txt,
+                              text=txt, confidence=conf,
                               regions=[str(r) for r in (getattr(ln, "regions", None) or [])]))
         texts.append(txt)
+        if conf is not None:
+            confidences.append(conf)
     strip_report = None
     if lines_per_crop > 1:
         # How many lines each strip came back with, against how many were in it
@@ -433,12 +467,14 @@ async def recognize_lines(
         # puts no text on a wrong line box; it is counted, because k±1 is also
         # what a model that skipped or invented a line looks like.
         parts = [len([t for t in txt.splitlines() if t.strip()])
-                 for _i, _ln, txt in sorted(done, key=lambda r: r[0])]
+                 for _i, _ln, txt, _c in sorted(done, key=lambda r: r[0])]
         off = [i for i, (n, k) in enumerate(zip(parts, members_of)) if n != k]
         strip_report = {"lines_per_crop": lines_per_crop, "count": len(parts),
                         "lines": members_of, "parts": parts, "mismatched": off}
     return RecognitionResult(
         model=model_id, engine=engine, text="\n".join(texts), lines=out_lines,
+        # The page's, as kraken gives it: the mean over the lines that have one.
+        confidence=(sum(confidences) / len(confidences)) if confidences else None,
         timing_ms=int((time.perf_counter() - t0) * 1000),
         segmented_by=seg.segmented_by, segmentation_id=seg_id, version=__version__,
         strips=strip_report,
