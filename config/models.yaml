@@ -885,6 +885,61 @@ models:
       - https://huggingface.co/datasets/dh-unibe/image-text_koenigsfelden-charters-post-1500
       - https://huggingface.co/datasets/dh-unibe/image-text_aaeb-xiv-xvii
 
+  # The two medieval models whose training left german-medieval-v1 out
+  # (agentic_historian#903). kraken-medieval-german-v2 and qwen3vl-medieval-german-v3
+  # cannot be measured there: the Qwen trained on 3,091 pages of the set's
+  # reserved documents (training-atr-models docs/HELDOUT_BOUNDARY.md), and the
+  # kraken's train manifest is gone. These two can: the kraken records
+  # reserved_pages 3711 and held-out fingerprint 9a713b8fb92fb34b in its
+  # metadata.json, the Qwen is `clean` in the census of 17.10.2026.
+  - id: kraken-medieval-finetune-vs-scratch-02-r1-04da08b11c69
+    engine: kraken
+    hf_repo: dh-unibe/kraken-medieval-finetune-vs-scratch-02-r1-04da08b11c69
+    base_model: "10.5281/zenodo.15030337"
+    description: >-
+      Medieval German (dh-unibe), fine-tuned from CATMuS Medieval on the four
+      corpora of kraken-medieval-german-v2 with german-medieval-v1's documents
+      reserved: the kraken that can be measured held out on that set.
+    task: htr
+    level: page
+    languages: [de]
+    scripts: [Medieval]
+    centuries: [14, 15, 16, 17]
+    vram_mb: 500
+    residency: lazy
+    gpu_affinity: 1
+    training_datasets:
+      - https://huggingface.co/datasets/dh-unibe/image-text_rats-und-richtebuecher_xv-xvi
+      - https://huggingface.co/datasets/dh-unibe/image-text_bullinger-autoren
+      - https://huggingface.co/datasets/dh-unibe/image-text_koenigsfelden-charters-post-1500
+      - https://huggingface.co/datasets/dh-unibe/image-text_aaeb-xiv-xvii
+
+  - id: ladder-med-qwen35-9b-v2
+    engine: vllm
+    description: >-
+      Lines of medieval German hands (Rats- und Richtebuecher, Bullinger,
+      Koenigsfelden, AAEB), a Qwen3.5-9B LoRA trained on line crops with
+      german-medieval-v1's documents reserved. CER 0.1375 on its own 200-line
+      draw; a line model: give it one line.
+    vllm_venv: vllm-next
+    max_num_seqs: 64     # hybrid model: at vLLM's 256 it does not start (see ModelSpec)
+    hf_repo: dh-unibe/ladder-med-qwen35-9b-v2
+    base_model: Qwen/Qwen3.5-9B
+    task: htr
+    level: line          # trained at granularity: line, max_pixels 262144
+    prompt: Transcribe the handwritten text in this image exactly as written.
+    languages: [de]
+    scripts: [Medieval]
+    centuries: [14, 15, 16, 17]
+    vram_mb: 24000       # estimate: 9B in bf16 after the merge plus cache; not measured
+    residency: lazy
+    gpu_affinity: 1
+    training_datasets:
+      - https://huggingface.co/datasets/dh-unibe/image-text_rats-und-richtebuecher_xv-xvi
+      - https://huggingface.co/datasets/dh-unibe/image-text_bullinger-autoren
+      - https://huggingface.co/datasets/dh-unibe/image-text_koenigsfelden-charters-post-1500
+      - https://huggingface.co/datasets/dh-unibe/image-text_aaeb-xiv-xvii
+
   # HTR model for (Japanese) Kuzushiji — Stökl Ben Ezra, 2024. Kuronet dataset.
   - id: kraken-kuzushiji
     engine: kraken
