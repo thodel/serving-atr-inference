@@ -891,7 +891,10 @@ models:
   # reserved documents (training-atr-models docs/HELDOUT_BOUNDARY.md), and the
   # kraken's train manifest is gone. These two can: the kraken records
   # reserved_pages 3711 and held-out fingerprint 9a713b8fb92fb34b in its
-  # metadata.json, the Qwen is `clean` in the census of 17.10.2026.
+  # metadata.json; the Qwen, retrained on 12.12.2026 after the scratch purge took
+  # the October weights (record 20261211T154210Z-ladder-med-qwen35-9b-v2), is
+  # `clean` by heldout_boundary.py --job: 7,566 of 7,566 pages name a document,
+  # none reserved.
   - id: kraken-medieval-finetune-vs-scratch-02-r1-04da08b11c69
     engine: kraken
     hf_repo: dh-unibe/kraken-medieval-finetune-vs-scratch-02-r1-04da08b11c69
@@ -919,8 +922,8 @@ models:
     description: >-
       Lines of medieval German hands (Rats- und Richtebuecher, Bullinger,
       Koenigsfelden, AAEB), a Qwen3.5-9B LoRA trained on line crops with
-      german-medieval-v1's documents reserved. CER 0.1375 on its own 200-line
-      draw; a line model: give it one line.
+      german-medieval-v1's documents reserved. CER 0.1333 on its own 200-line
+      draw (retrained 12.12.2026); a line model: give it one line.
     vllm_venv: vllm-next
     max_num_seqs: 64     # hybrid model: at vLLM's 256 it does not start (see ModelSpec)
     hf_repo: dh-unibe/ladder-med-qwen35-9b-v2
