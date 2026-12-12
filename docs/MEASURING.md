@@ -19,7 +19,7 @@ ATR_TRAINING_REPO=~/Repo/training-atr-models \
 ATR_TRAINING_PYTHON=~/Repo/training-atr-models/.venvs/kraken-train/bin/python \
 bash scripts/measure_model.sh qwen3vl-medieval-german-v3 [--n 15] [--vllm next] \
     [--pages <model|job id | eval_pages archive> | --page-set <eval_sets/<set>/vlm-pages-<side>>] \
-    [--serve <dir|hf repo>] [--keep] [-- <further eval_granularity.py arguments>]
+    [--serve <dir|hf repo>] [--keep] [--via-share] [-- <further eval_granularity.py arguments>]
 ```
 
 On asteraix (19.11.2026), from `~/Repo/serving-atr-inference`, set these as well:
@@ -52,6 +52,25 @@ runs `eval_granularity.py` from training-atr-models and takes everything down.
   instead of pages drawn from the model's own job. This is the way for a model trained on
   UBELIX, whose job and pages are not on the share. `eval_granularity.py` checks the draw
   against its `benchmark.json`.
+- **`--via-share`** takes everything from the research share, so that nothing is copied
+  between the boxes (#182). They cannot reach each other, but all of them see the share:
+  - the adapter from `trained-ubelix/<id>/`, else `training_folder/trained/<id>/`. The entry
+    in `config/models.yaml` may name a hub repo that does not exist yet, or be missing;
+  - the run's `job.json` and page lists from `trained-ubelix/_jobs/<job id>/`, where a Slurm
+    job leaves them. Without them the set cannot be proven held out;
+  - the page set, given as `<set>/vlm-pages-<side>`, from `eval_sets/`.
+
+  What is missing is named before a card is claimed. Code does not travel over the share:
+  asteraix reaches GitHub, so run `git pull` in both checkouts. The command prints both
+  revisions, `-dirty` included. The whole measurement of a UBELIX model is then, on asteraix:
+
+  ```bash
+  ATR_TRAINING_REPO=~/Repo/training-atr-models \
+  ATR_TRAINING_PYTHON=~/Repo/training-atr-models/.venvs/kraken-train/bin/python \
+  ATR_EVAL_PYTHON=~/Repo/training-atr-models/.venvs/kraken-train/bin/python \
+  bash scripts/measure_model.sh qwen3.5-4b-german-kurrent-xvi-xix-line-v2 --via-share \
+      --vllm next --page-set german-kurrent-xvi-xix-v1/vlm-pages-val -- --max-pages 120
+  ```
 - **The usable line.** At the end, the command prints each level's CER, its verdict against
   15 % CER and how many crops are at or under it. The rule: **a reading above 15 % is
   useless**, whatever it beats (26.11.2026). `eval_granularity.py` sets the verdict against a

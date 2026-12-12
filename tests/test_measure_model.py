@@ -306,6 +306,77 @@ def test_pages_and_a_page_set_are_one_or_the_other(tmp_path):
     assert done.returncode == 2 and "not both" in done.stderr and steps == []
 
 
+# ── --via-share: nothing the measurement reads comes as a copy (#182) ────────
+
+FAKE_HELDOUT = """import json, os, sys
+keys = ("ATR_TRAIN_TRAINED_ROOT", "ATR_TRAIN_JOBS_ROOT", "ATR_MEASURE_JOB_STORES")
+open(os.environ["STEPS"], "a").write("heldout " + json.dumps({k: os.environ.get(k) for k in keys}) + "\\n")
+json.dump({"verdict": "clean", "why": "fake"}, open(sys.argv[sys.argv.index("--out") + 1], "w"))
+"""
+
+
+def _share(tmp_path, model=None, where="trained-ubelix"):
+    share = tmp_path / "share"
+    pset = share / "eval_sets" / "set-v1" / "vlm-pages-val"
+    pset.mkdir(parents=True)
+    (pset / "benchmark.json").write_text("{}")
+    if model:
+        (share / where / model).mkdir(parents=True)
+        (share / where / model / "adapter_config.json").write_text("{}")
+    (tmp_path / "heldout.py").write_text(FAKE_HELDOUT)
+    return share
+
+
+def _via_share(tmp_path, share, model, *args, **extra):
+    for k in ("ATR_TRAIN_TRAINED_ROOT", "ATR_TRAIN_JOBS_ROOT", "ATR_MEASURE_JOB_STORES"):
+        extra.setdefault(k, None)
+    return _run(tmp_path, model, "--via-share", "--page-set", "set-v1/vlm-pages-val", *args,
+                ATR_MEASURE_SHARE=str(share),
+                ATR_MEASURE_HELDOUT_CHECK=str(tmp_path / "heldout.py"), **extra)
+
+
+def test_via_share_takes_adapter_page_lists_and_page_set_from_the_share(tmp_path):
+    share = _share(tmp_path, "u-1")
+    done, steps = _via_share(tmp_path, share, "u-1")
+    assert done.returncode == 0, done.stderr
+    assert [x.split()[0] for x in steps] == ["heldout", "eval_env", "merge", "serve", "granularity"]
+    assert json.loads(steps[0].split(" ", 1)[1]) == {
+        "ATR_TRAIN_TRAINED_ROOT": str(share / "trained-ubelix"),
+        "ATR_TRAIN_JOBS_ROOT": str(share / "training_folder" / "jobs"),
+        "ATR_MEASURE_JOB_STORES": str(share / "trained-ubelix" / "_jobs")}
+    assert f"--only u-1 --adapter {share / 'trained-ubelix' / 'u-1'} " in steps[2]
+    assert f"--page-set {share / 'eval_sets' / 'set-v1' / 'vlm-pages-val'} " in steps[-1]
+    assert "code: serving " in done.stderr and "training " in done.stderr
+
+
+def test_via_share_finds_a_model_this_box_trained_and_keeps_the_callers_stores(tmp_path):
+    share = _share(tmp_path, "a-1", where="training_folder/trained")
+    done, steps = _via_share(tmp_path, share, "a-1", ATR_MEASURE_JOB_STORES="/own/store")
+    assert done.returncode == 0, done.stderr
+    env = json.loads(steps[0].split(" ", 1)[1])
+    assert env["ATR_TRAIN_TRAINED_ROOT"] == str(share / "training_folder" / "trained")
+    assert env["ATR_MEASURE_JOB_STORES"] == f"{share / 'trained-ubelix' / '_jobs'}:/own/store"
+
+
+def test_via_share_names_what_is_not_there_before_a_card_is_claimed(tmp_path):
+    share = _share(tmp_path)
+    done, steps = _via_share(tmp_path, share, "nowhere")
+    assert done.returncode == 1 and "no adapter of nowhere in" in done.stderr
+    assert steps == [] and _workspaces(tmp_path) == []
+
+
+def test_via_share_without_the_share_says_so(tmp_path):
+    _share(tmp_path)
+    done, steps = _via_share(tmp_path, tmp_path / "unmounted", "m")
+    assert done.returncode == 1 and "is the research share mounted?" in done.stderr
+    assert steps == [] and _workspaces(tmp_path) == []
+
+
+def test_without_via_share_the_registry_names_the_adapter(tmp_path):
+    _, steps = _run(tmp_path, "m-16")
+    assert "--adapter" not in next(x for x in steps if x.startswith("merge"))
+
+
 @pytest.mark.parametrize("args", [[], ["a", "b"], ["m", "--vllm", "latest"], ["m", "--bogus"]])
 def test_bad_arguments_claim_nothing(tmp_path, args):
     done, steps = _run(tmp_path, *args)
