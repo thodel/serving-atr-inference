@@ -218,15 +218,16 @@ The launcher therefore computes the fraction for each launch, from the registry'
 and it refuses the launch when `free − 2048` is below the larger of
 
 - `vram_mb × 1.15`, and
-- the **measured need** + 1024 MiB, for a model with `vram_measured` (#294).
+- what the **measured need** takes, for a model with `vram_measured` (#294): the least
+  memory whose share of the card, rounded down to 1 %, still gives vLLM that much.
+  vLLM counts 45517 MiB where `nvidia-smi` says 46068, so a need of 15955 is 0.36 of
+  the card, or 16585 MiB.
 
-The 1024 MiB is what gets lost between free memory and grant: rounding to 1 % of the
-card (up to 461 MiB), and vLLM counting 45517 MiB where `nvidia-smi` says 46068 (551).
-It is not a wish for more KV cache. Where no launch ever stated its KV need, the
-measured need is a floor without it. Refusing below the floor is still right, since
-less is certainly too little. Replayed over the 289 launches in the journal on
-12.12.2026, the rule refuses none of the 192 that came up, and it refuses the one of
-14.09. that died 31 MiB short.
+Where no launch ever stated its KV need, the measured need is a floor without it.
+Refusing below the floor is still right, since less is certainly too little. Replayed
+over the journal on 12.12.2026, the rule refuses none of the 183 launches that came up
+and have a measurement, and it refuses all seven that died stating a KV cache they
+lacked the room for.
 
 A measurement counts only for the venv it was taken in (`vllm_venv` in the block), and
 its KV need is scaled to the `--max-model-len` the launch asks for. If a measurement

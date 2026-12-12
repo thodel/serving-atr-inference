@@ -163,13 +163,10 @@ KV_HEADROOM = 1.6
 #: short that a page does not fit in it, which is worse than a clear refusal.
 MIN_HEADROOM = 1.15
 
-#: Added to a measured need before it is held against the card (#294): what is
-#: lost between the memory a launch is given here and the memory vLLM gets.
-#: The utilisation is floored to two decimals (up to 461 MiB of an A40), and it
-#: is a fraction of the 45517 MiB vLLM counts, not of ``nvidia-smi``'s 46068
-#: (551 MiB at most). Together 1012. No opinion about how much KV cache would be
-#: nice to have is in it: that is what ``vram_mb`` x :data:`KV_HEADROOM` is for.
-GRANT_LOSS_MB = 1024
+#: What ``nvidia-smi`` counts on an A40 beyond what vLLM does (46068 against
+#: 45517 MiB), and the latter for a measurement that does not name its card.
+CARD_GAP_MB = 551
+A40_VLLM_MB = 45517
 
 #: Left to the card on top of the model's share: the CUDA context of the process
 #: itself, fragmentation, and whatever the small engine services on the same card
@@ -317,14 +314,14 @@ def measured_minimum_mb(spec: ModelSpec, settings: Settings) -> int:
     stated it, so less than the floor is certainly too little; a launch between
     the floor and the true need still dies, as it did before.
 
-    Replayed over the 289 launches in idhefix's journal (12.12.2026): none of the
-    192 that came up had a smaller grant, and the one of 14.09. that was 31 MiB
-    short did.
+    Replayed over idhefix's journal (12.12.2026): of the 183 launches that came up
+    and have a measurement it refuses none, and it refuses all seven that died
+    stating a KV cache they lacked the room for.
     """
     if not measurement_describes(spec, settings):
         return 0
     needed = spec.vram_measured.needed_mib(launch_max_model_len(spec, settings))
-    return 0 if needed is None else needed + GRANT_LOSS_MB
+    return 0 if needed is None else grant_covering(needed, spec.vram_measured.card_mib)
 
 
 def launch_minimum_mb(spec: ModelSpec, settings: Settings) -> int:
@@ -342,8 +339,22 @@ def _minimum_origin(spec: ModelSpec, settings: Settings) -> str:
     """Which of the two numbers :func:`launch_minimum_mb` is, for a refusal."""
     measured = measured_minimum_mb(spec, settings)
     if measured > (spec.vram_mb or 0) * MIN_HEADROOM:
-        return f"measured need {measured - GRANT_LOSS_MB} + {GRANT_LOSS_MB} rounding"
+        needed = spec.vram_measured.needed_mib(launch_max_model_len(spec, settings))
+        return f"measured need {needed}, rounded up to {measured}"
     return f"model {spec.vram_mb or 0} x {MIN_HEADROOM}"
+
+
+def grant_covering(need_mb: int, card_mb: int | None) -> int:
+    """The least memory out of which vLLM gets ``need_mb``, in ``nvidia-smi``'s MiB.
+
+    The launcher turns memory into a utilisation floored to a hundredth, and vLLM
+    takes that fraction of a smaller card (:data:`CARD_GAP_MB`): 15955 MiB need
+    0.36 of an A40, so 16585 have to be there. Exact, not the need plus the largest
+    possible loss: that would have refused a launch of 15.10. that ran, by 20 MiB.
+    """
+    card = card_mb or A40_VLLM_MB
+    hundredths = math.ceil(need_mb * 100 / card)
+    return math.ceil(hundredths * (card + CARD_GAP_MB) / 100)
 
 
 def vram_provenance(spec: ModelSpec, headroom: float = KV_HEADROOM,

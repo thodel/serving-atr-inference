@@ -27,7 +27,7 @@ from atr_serving.app import create_app
 from atr_serving.config import Settings
 from atr_serving.engine_activity import EngineActivity
 from atr_serving.gpu import Card, Process
-from atr_serving.manager import GRANT_LOSS_MB
+from atr_serving.manager import grant_covering
 from atr_serving.registry import ModelSpec, VramMeasurement
 
 HEADERS = {"X-API-Key": "test-key"}
@@ -177,7 +177,7 @@ def test_a_measured_need_above_the_registry_is_what_the_lease_frees(env):
         body = _dry(env, "measured").json()
     finally:
         FakeRegistry.MODELS.pop("measured")
-    assert body["needed_mib"] == 15_955 + GRANT_LOSS_MB + 2048
+    assert body["needed_mib"] == grant_covering(15_955, None) + 2048 == 16_585 + 2048
 
 
 # ── the lease ────────────────────────────────────────────────────────────────
