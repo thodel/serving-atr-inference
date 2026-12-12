@@ -431,6 +431,59 @@ models:
       - https://huggingface.co/datasets/dh-unibe/image-text_dach-gt
       - https://huggingface.co/datasets/dh-unibe/image-text_weisthuemer
 
+  # The mixed arm of training-atr-models#59, and the first trained model served at
+  # `level: block` (#186): half its samples were lines, 30 % blocks of six
+  # consecutive lines, 20 % whole pages. The block model the issue was written
+  # for, qwen3vl-german-xix-block-v1, went with the UBELIX scratch purge
+  # (training-atr-models#426, #440), so this is the model that has seen blocks.
+  # Trained with the 130 documents of german-kurrent-xvi-xix-v1 held back.
+  #
+  # lines_per_crop is the k of its training (`block_lines: 6`), not a setting to
+  # tune here. No max_pixels: the block budget of the training is the default at
+  # this level. What comes back is one `Line` per strip with the strip's box;
+  # geometry per line exists only at `level: line`.
+  - id: qwen3.5-4b-german-kurrent-xvi-xix-mixed-v1
+    engine: vllm
+    description: >-
+      German Kurrent and chancery hands, 16th to 19th century, read in strips of
+      six consecutive lines. Output is the text of a strip with one box around
+      it, not a box per line.
+    vllm_venv: vllm-next
+    max_num_seqs: 64     # hybrid model: at vLLM's 256 it does not start (see ModelSpec)
+    hf_repo: dh-unibe/qwen3.5-4b-german-kurrent-xvi-xix-mixed-v1
+    base_model: Qwen/Qwen3.5-4B
+    task: htr
+    level: block         # 30 % of its training samples; measured there (#186)
+    lines_per_crop: 6    # block_lines of the training
+    prompt: Transcribe the handwritten text in this image exactly as written.
+    languages: [de]
+    scripts: [Kurrent]
+    centuries: [16, 17, 18, 19]
+    vram_mb: 12000       # page-v1's, same base and same LoRA rank; not measured
+    residency: lazy
+    gpu_affinity: 1
+    training_datasets:
+      - https://huggingface.co/datasets/dh-unibe/image-text_zh-regierungsratsprotokolle
+      - https://huggingface.co/datasets/dh-unibe/image-text_kurrent-xix
+      - https://huggingface.co/datasets/dh-unibe/image-text_rats-und-richtebuecher_xv-xvi
+      - https://huggingface.co/datasets/dh-unibe/image-text_koenigsfelden-charters-post-1500
+      - https://huggingface.co/datasets/dh-unibe/image-text_bullinger-autoren
+      - https://huggingface.co/datasets/dh-unibe/image-text_aaeb-xiv-xvii
+      - https://huggingface.co/datasets/dh-unibe/image-text_historisches-grundbuch-basel_xix-xx_train
+      - https://huggingface.co/datasets/dh-unibe/image-text_german-20th-century
+      - https://huggingface.co/datasets/dh-unibe/image-text_parlamentsdienste-protokolle
+      - https://huggingface.co/datasets/dh-unibe/image-text_nr-sr-vereinigte-bundesversammlung-xix
+      - https://huggingface.co/datasets/dh-unibe/image-text_koenigsfelden-charters-part-2
+      - https://huggingface.co/datasets/dh-unibe/image-text_koenigsfelden-adhr-colmar
+      - https://huggingface.co/datasets/dh-unibe/image-text_aaeb-xiv-xvii-part-2
+      - https://huggingface.co/datasets/dh-unibe/image-text_sg-missiven
+      - https://huggingface.co/datasets/dh-unibe/image-text_reichsanzeiger-gt
+      - https://huggingface.co/datasets/dh-unibe/image-text_gt-fraktur
+      - https://huggingface.co/datasets/dh-unibe/image-text_fibeln
+      - https://huggingface.co/datasets/dh-unibe/image-text_dtgt
+      - https://huggingface.co/datasets/dh-unibe/image-text_dach-gt
+      - https://huggingface.co/datasets/dh-unibe/image-text_weisthuemer
+
   - id: qwen3.5-4b-german-xix-v1
     engine: vllm
     # Disabled 2026-09-14 because Qwen3.5 could not be merged or served on this box

@@ -123,6 +123,7 @@ def test_only_the_models_vllm_011_cannot_load_use_the_second_vllm():
     registry = load_registry(REPO_ROOT / "config" / "models.yaml")
     on_next = sorted(s.id for s in registry.all() if s.vllm_venv == "vllm-next")
     assert on_next == ["gemma4-12b-german-xix-v1", "gemma4-e4b-german-xix-v1",
+                       "qwen3.5-4b-german-kurrent-xvi-xix-mixed-v1",
                        "qwen3.5-4b-german-kurrent-xvi-xix-page-v1",
                        "qwen3.5-4b-german-xix-v2"]
 
