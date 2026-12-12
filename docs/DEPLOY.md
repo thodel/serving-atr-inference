@@ -426,6 +426,8 @@ ss -tn state established '( sport = :8200 )'     # any requests in flight? Wait 
 curl -s -H "X-API-Key: $KEY" localhost:8200/train/jobs | python3 -c \
   'import json,sys; print([j["id"] for j in json.load(sys.stdin)["jobs"] if j["status"] == "registering"])'
                                                   # must print []; otherwise wait
+timeout 15 ls /mnt/wbkolleg_dh_1/Textrecognition_Training/registry/trained | wc -l
+                                                  # must count the trained models; on an error or 0, wait
 git pull --ff-only
 systemctl --user restart atr-gateway
 ```
@@ -435,6 +437,15 @@ systemctl --user restart atr-gateway
   model then stays disabled
   ([INFRASTRUCTURE.md § What survives what](INFRASTRUCTURE.md#what-survives-what)).
   `ss` can miss it, because the gate holds no connection between two attempts.
+- **Do not restart while the share is unreadable.** The running gateway keeps the
+  trained registrations it read before (`Cannot read … keeping the 34 shared
+  registration(s)` in the journal), so an outage does not show from outside. A
+  restarted gateway has nothing to keep and serves only the curated models until
+  the share answers again. On 2026-12-12 a restart during such an outage ("Host is
+  down", from idhefix only; tei read the share at the same time) took 9 trained
+  models away for about a minute. The gateway looks again every 5 s and picked them
+  up by itself. After a restart, compare the number of models in `/models` with the
+  one before it.
 - **A gateway restart drops every resident vLLM model.** The models run as children of
   the unit. The next request for a model reloads it, which takes about 45 s for the 4B
   xix. The registry is read again: the curated models from the checkout, the trained
