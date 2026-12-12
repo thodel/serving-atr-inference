@@ -24,7 +24,9 @@
 #
 #   reads every launch from the gateway's journal. `--report` shows what each
 #   launch needs and what vram_mb buys; `--check` (also a test) fails when
-#   vram_mb x 1.6 no longer covers a measured need.
+#   vram_mb x 1.6 no longer covers a measured need. A measurement also refuses a
+#   launch the card has too little room for (#294), as long as its `vllm_venv` is
+#   the venv that serves the model.
 #
 # idhefix placement (see docs/idhefix-environment.md): GPU 0 is SHARED with a
 # live RAG service (~10 GB), GPU 1 is free. Default everything to GPU 1; the
@@ -136,6 +138,7 @@ models:
       max_model_len: 16384
       gpu_memory_utilization: 0.38
       card_mib: 45517
+      vllm_venv: vllm
       launches: 7
       note: "vLLM from .venvs/vllm; overhead over the last 7 launches in it varies by 4 MiB"
       host: srv
@@ -188,6 +191,7 @@ models:
       max_model_len: 8192
       gpu_memory_utilization: 0.41
       card_mib: 45517
+      vllm_venv: vllm
       launches: 4
       note: "vLLM from .venvs/vllm; overhead over the last 4 launches in it varies by 52 MiB"
       host: srv
@@ -250,7 +254,8 @@ models:
       max_model_len: 8192
       gpu_memory_utilization: 0.41
       card_mib: 45517
-      launches: 72
+      vllm_venv: vllm-next
+      launches: 74
       note: "vLLM from .venvs/vllm-next; overhead over the last 10 launches in it varies by 0 MiB"
       host: srv
       measured_at: "2026-12-12"
@@ -318,6 +323,7 @@ models:
       max_model_len: 8192
       gpu_memory_utilization: 0.52
       card_mib: 45517
+      vllm_venv: vllm-next
       launches: 1
       note: "vLLM from .venvs/vllm-next; overhead over the last 1 launches in it varies by 0 MiB"
       host: srv
@@ -401,6 +407,7 @@ models:
       max_model_len: 8192
       gpu_memory_utilization: 0.41
       card_mib: 45517
+      vllm_venv: vllm-next
       launches: 77
       note: "vLLM from .venvs/vllm-next; overhead over the last 10 launches in it varies by 0 MiB"
       host: srv
@@ -527,11 +534,13 @@ models:
       weights_mib: 8797
       overhead_mib: 4806
       kv_cache_mib: 5059
+      kv_needed_mib: 1152
       max_model_len: 8192
       gpu_memory_utilization: 0.41
       card_mib: 45517
+      vllm_venv: vllm
       launches: 7
-      note: "vLLM from .venvs/vllm; overhead over the last 7 launches in it varies by 59 MiB"
+      note: "vLLM from .venvs/vllm; overhead over the last 7 launches in it varies by 59 MiB; KV need scaled from 2304 MiB stated at 16384 tokens"
       host: srv
       measured_at: "2026-12-12"
       gpu: 1
@@ -1493,6 +1502,7 @@ models:
       max_model_len: 8192
       gpu_memory_utilization: 0.62
       card_mib: 45517
+      vllm_venv: vllm-apertus
       launches: 12
       note: "vLLM from .venvs/vllm-apertus; overhead over the last 10 launches in it varies by 840 MiB"
       host: srv
@@ -1540,6 +1550,7 @@ models:
       max_model_len: 8192
       gpu_memory_utilization: 0.62
       card_mib: 45517
+      vllm_venv: vllm-apertus
       launches: 1
       note: "vLLM from .venvs/vllm-apertus; overhead over the last 1 launches in it varies by 0 MiB"
       host: srv

@@ -184,7 +184,8 @@ its base. This needs the vLLM venv and downloads missing bases:
 ```
 
 The gateway's ModelManager serves the merged full model automatically (setting
-`vllm_merged_dir`). The merge also records the merged weights' size as `vram_mb` in the
+`vllm_merged_dir`). The merge also records a planning number as `vram_mb`, the merged weights plus
+what a measured model on the same base needs beside them (#294), in the
 model's registration on the share (`registry/trained/ID.yaml`, written the way the
 trainer writes it), because that number sizes every launch of the model (see
 [How much of the card a model gets](#how-much-of-the-card-a-model-gets)) and the merge
@@ -213,6 +214,25 @@ The launcher therefore computes the fraction for each launch, from the registry'
 `vram_mb` and `nvidia-smi` (`manager.plan_gpu_budget`):
 
 `min(vram_mb × 1.6, free − 2048 MiB) / total`, rounded down to two decimals
+
+and it refuses the launch when `free − 2048` is below the larger of
+
+- `vram_mb × 1.15`, and
+- the **measured need** + 1024 MiB, for a model with `vram_measured` (#294).
+
+The 1024 MiB is what gets lost between free memory and grant: rounding to 1 % of the
+card (up to 461 MiB), and vLLM counting 45517 MiB where `nvidia-smi` says 46068 (551).
+It is not a wish for more KV cache. Where no launch ever stated its KV need, the
+measured need is a floor without it. Refusing below the floor is still right, since
+less is certainly too little. Replayed over the 289 launches in the journal on
+12.12.2026, the rule refuses none of the 192 that came up, and it refuses the one of
+14.09. that died 31 MiB short.
+
+A measurement counts only for the venv it was taken in (`vllm_venv` in the block), and
+its KV need is scaled to the `--max-model-len` the launch asks for. If a measurement
+is outdated and refuses a model that would fit, run `--from-journal --write` again or
+delete the `vram_measured` block; `ATR_VLLM_AUTOSIZE=false` is the way out for all.
+`POST /headroom` frees up to the same minimum.
 
 A launch needs three things out of that grant: the weights, an **overhead** that
 does not scale with them (activation peak, CUDA graphs, vLLM's own context) and
@@ -274,7 +294,7 @@ vLLM qwen3vl-german-xix-v1 gpu budget: 0.42 = 19200 of 45516 MiB
   (vram_mb 12000 x 1.6), 31047 MiB free
 ```
 
-If the card cannot hold the model even at 1.15×, the request fails **before** the
+If the card cannot hold that minimum, the request fails **before** the
 launch, with a message that names the free and total memory. Otherwise vLLM would fail
 only after a minute of loading weights. `GET /gpu` then shows what is holding the
 memory.

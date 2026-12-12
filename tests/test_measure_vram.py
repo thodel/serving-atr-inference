@@ -247,9 +247,8 @@ def test_a_measured_model_names_when_and_where():
 
 
 def test_a_vram_mb_that_buys_too_little_is_named_in_the_sizing_line():
-    """Not an error — refusing a launch over a stale entry would ground the host
-    — but the arithmetic above the line used a number that cannot work, so the
-    line says by how much."""
+    """The arithmetic above the line used a number that cannot work, so the line
+    says by how much."""
     spec = _spec(vram_mb=8797, vram_measured=VramMeasurement(
         weights_mib=8797, overhead_mib=4854, kv_needed_mib=2304,
         host="idhefix", measured_at="2026-12-12"))
@@ -522,13 +521,32 @@ def test_the_summary_takes_the_latest_launch_and_the_need_its_failure_stated():
     assert summary["weights_mib"] + summary["overhead_mib"] + 2304 > int(8797 * 1.6)
 
 
-def test_a_need_stated_for_another_context_length_is_not_borrowed():
+def test_a_need_stated_at_a_longer_context_is_scaled_down_and_says_so():
     log = JOURNAL.replace("--gpu-memory-utilization 0.45 --max-model-len 16384",
                           "--gpu-memory-utilization 0.45 --max-model-len 8192")
 
     summary = mv.summarise(mv.parse_launches(log), "qwen3vl-medieval-german-v3")
 
-    assert summary["max_model_len"] == 8192 and summary["kv_needed_mib"] is None
+    assert summary["max_model_len"] == 8192 and summary["kv_needed_mib"] == 1152
+    assert "scaled from 2304 MiB stated at 16384" in summary["note"]
+
+
+def test_a_need_stated_at_a_shorter_context_is_not_scaled_up():
+    """Scaling up overstates the need of a model whose cache is not all per-token,
+    and an overstated need refuses a launch that would have run (#294)."""
+    log = JOURNAL.replace("--gpu-memory-utilization 0.45 --max-model-len 16384",
+                          "--gpu-memory-utilization 0.45 --max-model-len 32768")
+
+    summary = mv.summarise(mv.parse_launches(log), "qwen3vl-medieval-german-v3")
+
+    assert summary["max_model_len"] == 32768 and summary["kv_needed_mib"] is None
+
+
+def test_the_summary_names_the_venv_its_launches_ran_in():
+    launches = mv.parse_launches(JOURNAL)
+
+    assert mv.summarise(launches, "qwen3vl-medieval-german-v3")["vllm_venv"] == "vllm"
+    assert mv.summarise(launches, "qwen3.5-4b-german-xix-v2")["vllm_venv"] == "vllm-next"
 
 
 def test_a_model_never_launched_has_no_summary():

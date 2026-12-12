@@ -7,6 +7,7 @@ against this metadata to choose a model, then call ``/recognize`` with its id.
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Literal
@@ -67,6 +68,11 @@ class VramMeasurement(BaseModel):
     #: decides how much room there was for one.
     max_model_len: int | None = None
     gpu_memory_utilization: float | None = None
+    #: The vLLM venv (``.venvs/<name>``) the launches ran in. The overhead belongs
+    #: to it as much as to the model: the 4B Qwen3.5 went from 4.7 to 2.1 GiB with
+    #: a vLLM. A model served from another venv since is no longer described here,
+    #: and the launcher then does not hold it to these numbers (#294).
+    vllm_venv: str | None = None
     #: The card's memory as vLLM counts it (44.45 GiB on an A40, less than
     #: ``nvidia-smi``'s 46068 MiB). The utilisation is a fraction of this.
     card_mib: int | None = None
@@ -86,16 +92,24 @@ class VramMeasurement(BaseModel):
     #: explains a number that does not match its neighbours.
     note: str | None = None
 
-    def needed_mib(self) -> int | None:
-        """The smallest grant a launch at :attr:`max_model_len` survives, or None.
+    def needed_mib(self, max_model_len: int | None = None) -> int | None:
+        """The smallest grant a launch at ``max_model_len`` survives, or None.
 
         Weights + overhead + the stated KV need. Without a stated need the KV term
         is left out, so the figure is a floor a launch certainly needs, not one it
         certainly survives — :meth:`needed_is_complete` says which.
+
+        ``max_model_len`` is the context the launch asks for; without it, the one
+        the measurement was taken at. One request's KV cache grows with its
+        tokens, so the stated need is scaled to it: 2304 MiB at 16384 tokens is
+        1152 at 8192 (a 4B Qwen3-VL, 0.14 MiB a token at either length).
         """
         if self.weights_mib is None or self.overhead_mib is None:
             return None
-        return self.weights_mib + self.overhead_mib + (self.kv_needed_mib or 0)
+        kv = self.kv_needed_mib or 0
+        if kv and max_model_len and self.max_model_len:
+            kv = math.ceil(kv * max_model_len / self.max_model_len)
+        return self.weights_mib + self.overhead_mib + kv
 
     def needed_is_complete(self) -> bool:
         return self.needed_mib() is not None and self.kv_needed_mib is not None

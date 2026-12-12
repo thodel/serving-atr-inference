@@ -56,13 +56,17 @@ MAX_TTL_S = 3600.0
 ENDED_MEMORY = 64
 
 
-def needed_mib(vram_mb: int, *, min_headroom: float, reserve_mb: int) -> int:
+def needed_mib(vram_mb: int, *, min_headroom: float, reserve_mb: int,
+               measured_mb: int = 0) -> int:
     """Die Schwelle, ab der der vLLM-Start nicht verweigert wird.
+
+    ``measured_mb`` ist ``manager.measured_minimum_mb``: Wo eine Messung sagt, dass
+    der Start mehr braucht als ``vram_mb * min_headroom``, gilt sie (#294).
 
     Dieselbe Rechnung wie ``manager.plan_gpu_budget`` und wie
     ``agentic_historian.utils.atr_gpu.needed_mib``: ``12000 → 15848``.
     """
-    return math.ceil(vram_mb * min_headroom) + reserve_mb
+    return math.ceil(max(vram_mb * min_headroom, measured_mb)) + reserve_mb
 
 
 @dataclass(frozen=True)

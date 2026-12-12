@@ -464,9 +464,12 @@ def summarise(launches: list[Launch], model_id: str) -> dict | None:
     The **most recent** successful launch decides weights, KV cache, settings and
     overhead: a vLLM upgrade changes the overhead (the 4B Qwen3.5 went from 4.7
     to 2.1 GiB with one), and the box runs what it runs now. The stated KV need
-    comes from the most recent failure in the same venv at the same
-    ``max_model_len`` — a need stated for another context length describes
-    another launch.
+    comes from the most recent failure in the same venv: at the same
+    ``max_model_len`` as it stands, at a longer one scaled down to this one. One
+    request's cache grows with its tokens, so 2304 MiB at 16384 is 1152 at 8192;
+    if part of it does not (a hybrid model), the result is a little low, and a
+    need that is a little low refuses nothing that would have run (#294). Never
+    scaled up, where the same error would.
     """
     mine = [x for x in launches if x.model == model_id]
     ok = [x for x in mine if x.ok]
@@ -475,9 +478,16 @@ def summarise(launches: list[Launch], model_id: str) -> dict | None:
     last = ok[-1]
     card = last.card_mib or next((x.card_mib for x in reversed(launches) if x.card_mib),
                                  _mib(str(A40_GIB)))
-    needed = next((x.kv_needed_mib for x in reversed(mine)
-                   if x.kv_needed_mib and x.venv == last.venv
-                   and x.max_model_len == last.max_model_len), None)
+    stated = [x for x in reversed(mine) if x.kv_needed_mib and x.venv == last.venv]
+    needed = next((x.kv_needed_mib for x in stated
+                   if x.max_model_len == last.max_model_len), None)
+    scaled = ""
+    if needed is None and last.max_model_len:
+        longer = next((x for x in stated if (x.max_model_len or 0) > last.max_model_len), None)
+        if longer is not None:
+            needed = math.ceil(longer.kv_needed_mib * last.max_model_len / longer.max_model_len)
+            scaled = (f"; KV need scaled from {longer.kv_needed_mib} MiB stated at "
+                      f"{longer.max_model_len} tokens")
     same_venv = [x.overhead_mib(card) for x in ok if x.venv == last.venv][-10:]
     spread = max(same_venv) - min(same_venv)
     return {
@@ -488,9 +498,10 @@ def summarise(launches: list[Launch], model_id: str) -> dict | None:
         "max_model_len": last.max_model_len,
         "gpu_memory_utilization": last.utilisation,
         "card_mib": card,
+        "vllm_venv": last.venv,
         "launches": len(ok),
         "note": (f"vLLM from .venvs/{last.venv}; overhead over the last "
-                 f"{len(same_venv)} launches in it varies by {spread} MiB"),
+                 f"{len(same_venv)} launches in it varies by {spread} MiB{scaled}"),
     }
 
 
