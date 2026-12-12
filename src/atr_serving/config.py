@@ -215,8 +215,10 @@ class Settings(BaseSettings):
     # above stays as the fallback for a model with no vram_mb and for a host where
     # nvidia-smi cannot be read. See manager.plan_gpu_budget.
     vllm_autosize: bool = True
-    # vram_mb is the weights; vLLM wants a KV cache, activation scratch and CUDA
-    # graphs out of the same allocation.
+    # vram_mb x this is the grant. vram_mb is a planning number, not the weights:
+    # a launch needs weights + an overhead that does not scale with them + a KV
+    # cache (#130, registry.VramMeasurement); `measure_vram.py --check` says when
+    # a vram_mb no longer buys that.
     vllm_vram_headroom: float = 1.6
     # Left to the card on top of the model's share: this process's CUDA context,
     # fragmentation, and growth in the small engines sharing the card.

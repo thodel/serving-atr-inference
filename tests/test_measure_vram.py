@@ -5,10 +5,11 @@ weights before dying on a KV cache it cannot fit — the 2026-09-14 failure, thi
 MiB short. Too high and a launch is refused, or a resident model evicted, for
 memory nothing wanted. Neither says "the registry was wrong".
 
-So three things are tested here: that a measurement can be read out of vLLM's own
-account of itself, that writing one back does not cost `config/models.yaml` the
-commentary that is most of its value, and that a measurement which has drifted
-away from the `vram_mb` beside it fails a check rather than a launch.
+So four things are tested here: that a measurement can be read out of vLLM's own
+account of itself — one warm launch, or every launch in the gateway's journal —
+that writing one back does not cost `config/models.yaml` the commentary that is
+most of its value, and that a `vram_mb` which no longer buys what a measured
+launch needs fails a check rather than a launch.
 """
 
 import sys
@@ -178,36 +179,44 @@ def test_an_unmeasured_registry_passes_the_check():
     assert mv.check([_model(), _model(id="n")]) == 0
 
 
-def test_a_measurement_matching_its_vram_mb_passes():
-    models = [_model(vram_mb=16100,
-                     vram_measured={"weights_mib": 16200, "host": "idhefix"})]
-
-    assert mv.check(models) == 0
+# 4B Qwen3-VL on vLLM 0.11, as the idhefix journal had it on 12.12.2026.
+QWEN3VL = {"weights_mib": 8797, "overhead_mib": 4854, "kv_needed_mib": 2304,
+           "host": "srv"}
 
 
-def test_an_under_declared_model_fails_the_check(capsys):
-    """The dangerous direction: every launch multiplies 12000 by 1.6 for a model
-    whose weights alone are 16100, so vLLM dies computing the KV cache."""
-    models = [_model(vram_mb=12000,
-                     vram_measured={"weights_mib": 16100, "host": "idhefix"})]
-
-    assert mv.check(models) == 1
-    assert "under-declared" in capsys.readouterr().out
+def test_a_vram_mb_that_buys_the_launch_passes():
+    assert mv.check([_model(vram_mb=12000, vram_measured=QWEN3VL)]) == 0
 
 
-def test_an_over_declared_model_fails_the_check(capsys):
-    models = [_model(vram_mb=18000,
-                     vram_measured={"weights_mib": 8521, "host": "idhefix"})]
+def test_vram_mb_equal_to_the_weights_fails_for_a_model_with_a_large_overhead(capsys):
+    """The issue's own plan, and what this check used to demand: `vram_mb` :=
+    the weights. 8797 x 1.6 = 14075 MiB against 15955 needed — the 2026-09-14
+    failure again, now with the numbers that explain it."""
+    assert mv.check([_model(vram_mb=8797, vram_measured=QWEN3VL)]) == 1
 
-    assert mv.check(models) == 1
-    assert "over-declared" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1880 short" in out and "at least 9972" in out
+
+
+def test_a_larger_vram_mb_is_margin_not_drift():
+    """Until 12.12. a vram_mb above the weights failed as "over-declared". It is
+    what keeps the Qwen3-VL launches alive, so it must not fail."""
+    assert mv.check([_model(vram_mb=30000, vram_measured=QWEN3VL)]) == 0
+
+
+def test_without_a_stated_kv_need_the_floor_still_fails_a_hopeless_vram_mb(capsys):
+    measured = {**QWEN3VL, "kv_needed_mib": None}            # floor 13651
+
+    assert mv.check([_model(vram_mb=8000, vram_measured=measured)]) == 1
+    assert "at least 13651" in capsys.readouterr().out
 
 
 def test_a_measurement_without_a_split_cannot_contradict_anything():
-    """`weights_mib: null` is what an unparsed journal leaves. It is not evidence
-    against `vram_mb`, so it must not fail the check."""
+    """`weights_mib: null` is what an unparsed journal leaves, and an unknown
+    overhead leaves the need unknown. Neither is evidence against `vram_mb`."""
     models = [_model(vram_measured={"weights_mib": None, "total_mib": 19200,
-                                    "host": "idhefix"})]
+                                    "host": "idhefix"}),
+              _model(vram_mb=100, vram_measured={"weights_mib": 8797, "host": "srv"})]
 
     assert mv.check(models) == 0
 
@@ -226,30 +235,43 @@ def test_an_unmeasured_model_says_so_in_the_sizing_line():
 
 
 def test_a_measured_model_names_when_and_where():
-    spec = _spec(vram_mb=8521, vram_measured=VramMeasurement(
-        total_mib=19200, weights_mib=8521, host="idhefix", measured_at="2026-09-26"))
-
-    reason = vram_provenance(spec)
-
-    assert "idhefix" in reason and "2026-09-26" in reason
-    assert "estimate" not in reason
-
-
-def test_drift_between_the_registry_and_the_card_is_named():
-    """Not an error — refusing a launch over a stale entry would ground the host
-    — but the arithmetic above the line used the stale number, so the line says
-    which number that was."""
     spec = _spec(vram_mb=12000, vram_measured=VramMeasurement(
-        total_mib=19200, weights_mib=16100, host="idhefix", measured_at="2026-09-26"))
+        weights_mib=8797, overhead_mib=4854, kv_needed_mib=2304,
+        host="idhefix", measured_at="2026-12-12"))
 
     reason = vram_provenance(spec)
 
-    assert "+4100" in reason and "12000" in reason
+    assert "idhefix" in reason and "2026-12-12" in reason
+    assert "needs 15955" in reason and "buys 19200" in reason
+    assert "estimate" not in reason and "short" not in reason
+
+
+def test_a_vram_mb_that_buys_too_little_is_named_in_the_sizing_line():
+    """Not an error — refusing a launch over a stale entry would ground the host
+    — but the arithmetic above the line used a number that cannot work, so the
+    line says by how much."""
+    spec = _spec(vram_mb=8797, vram_measured=VramMeasurement(
+        weights_mib=8797, overhead_mib=4854, kv_needed_mib=2304,
+        host="idhefix", measured_at="2026-12-12"))
+
+    reason = vram_provenance(spec)
+
+    assert "1880 MiB short" in reason and "8797" in reason
+
+
+def test_a_need_without_a_stated_kv_cache_is_called_a_floor():
+    spec = _spec(vram_mb=12000, vram_measured=VramMeasurement(
+        weights_mib=8817, overhead_mib=2155, host="idhefix", measured_at="2026-12-12"))
+
+    assert "at least 10972" in vram_provenance(spec)
 
 
 def test_a_measurement_without_a_split_still_names_its_origin():
     spec = _spec(vram_mb=500, vram_measured=VramMeasurement(
         total_mib=3072, host="idhefix", measured_at="2026-09-26"))
+    assert "idhefix" in vram_provenance(spec)
+    spec = _spec(vram_mb=500, vram_measured=VramMeasurement(
+        weights_mib=400, host="idhefix", measured_at="2026-09-26"))
 
     assert "idhefix" in vram_provenance(spec)
 
@@ -434,3 +456,114 @@ def test_the_warm_page_is_not_blank():
     with Image.open(io.BytesIO(sent["bytes"])) as page:
         colours = {c for _n, c in page.convert("RGB").getcolors(maxcolors=100000)}
     assert (0, 0, 0) in colours, "nothing for the segmenter to find"
+
+
+# ── every launch the journal holds (12.12.2026) ─────────────────────────────
+# Trimmed from the idhefix gateway journal: a failed launch that states its need,
+# two that came up at different utilisations, a request error days later, and a
+# second model in between.
+JOURNAL = """
+2026-10-15 14:25:12.1 | INFO | atr_serving.manager:start:454 - Launching vLLM: /h/.venvs/vllm/bin/vllm serve /c/m3 --host 127.0.0.1 --port 8210 --served-model-name qwen3vl-medieval-german-v3 --gpu-memory-utilization 0.34 --max-model-len 16384
+(EngineCore_DP0 pid=1) INFO 10-15 14:25:40 [gpu_model_runner.py:2602] Model loading took 8.5910 GiB and 3.1 seconds
+(EngineCore_DP0 pid=1) INFO 10-15 14:25:44 [gpu_worker.py:298] Available KV cache memory: 1.78 GiB
+(EngineCore_DP0 pid=1) ERROR 10-15 14:25:45 [core.py:708] ValueError: To serve at least one request with the models's max seq len (16384), (2.25 GiB KV cache is needed, which is larger than the available KV cache memory (1.78 GiB).
+2026-10-15 14:30:00.0 | INFO | atr_serving.manager:start:454 - Launching vLLM: /h/.venvs/vllm/bin/vllm serve /c/m3 --host 127.0.0.1 --port 8210 --served-model-name qwen3vl-medieval-german-v3 --gpu-memory-utilization 0.38 --max-model-len 16384
+(EngineCore_DP0 pid=2) INFO 10-15 14:30:28 [gpu_model_runner.py:2602] Model loading took 8.5910 GiB and 3.0 seconds
+(EngineCore_DP0 pid=2) INFO 10-15 14:30:33 [gpu_worker.py:298] Available KV cache memory: 3.55 GiB
+(EngineCore_DP0 pid=2) INFO 10-15 14:30:40 [core.py:210] init engine (profile, create kv cache, warmup model) took 12.1 seconds
+2026-10-17 09:00:00.0 | ERROR | atr_serving.api.routes:recognize:300 - ValueError: image too small
+2026-12-08 20:14:12.6 | INFO | atr_serving.manager:start:454 - Launching vLLM: /h/.venvs/vllm-next/bin/vllm serve /c/q35 --host 127.0.0.1 --port 8210 --served-model-name qwen3.5-4b-german-xix-v2 --gpu-memory-utilization 0.41 --max-model-len 8192
+(EngineCore pid=3) INFO 12-08 20:14:30 [gpu_worker.py:400] Free memory on device (25.72/44.45 GiB) on startup.
+(EngineCore pid=3) INFO 12-08 20:14:39 [model_runner.py:404] Model loading took 8.61 GiB memory and 2.8 seconds
+(EngineCore pid=3) INFO 12-08 20:14:55 [gpu_worker.py:625] Available KV cache memory: 7.51 GiB
+(EngineCore pid=3) INFO 12-08 20:14:59 [core.py:361] init engine (profile, create kv cache, warmup model) took 19.77 s
+2026-12-09 12:00:00.0 | INFO | atr_serving.manager:start:454 - Launching vLLM: /h/.venvs/vllm/bin/vllm serve /c/m3 --host 127.0.0.1 --port 8210 --served-model-name qwen3vl-medieval-german-v3 --gpu-memory-utilization 0.45 --max-model-len 16384
+(EngineCore_DP0 pid=4) INFO 12-09 12:00:28 [gpu_model_runner.py:2602] Model loading took 8.5910 GiB and 3.0 seconds
+(EngineCore_DP0 pid=4) INFO 12-09 12:00:33 [gpu_worker.py:298] Available KV cache memory: 6.67 GiB
+(EngineCore_DP0 pid=4) INFO 12-09 12:00:40 [core.py:210] init engine (profile, create kv cache, warmup model) took 12.0 seconds
+"""
+
+
+def test_every_launch_is_read_with_its_settings():
+    launches = mv.parse_launches(JOURNAL)
+
+    assert [x.model for x in launches] == [
+        "qwen3vl-medieval-german-v3", "qwen3vl-medieval-german-v3",
+        "qwen3.5-4b-german-xix-v2", "qwen3vl-medieval-german-v3"]
+    first = launches[0]
+    assert (first.venv, first.utilisation, first.max_model_len) == ("vllm", 0.34, 16384)
+    assert first.kv_needed_mib == 2304 and not first.ok
+    assert launches[2].card_mib == 45517
+
+
+def test_a_request_error_days_after_a_launch_does_not_fail_it():
+    """The journal interleaves requests with launches. Once vLLM says its engine
+    is up, a ValueError from a request belongs to the request."""
+    assert mv.parse_launches(JOURNAL)[1].ok
+
+
+def test_the_overhead_repeats_across_utilisations():
+    """The reason the overhead is a property of the model: two launches at 0.38
+    and 0.45 leave the same grant-less-weights-less-KV, to a few MiB."""
+    one, two = (x for x in mv.parse_launches(JOURNAL) if x.ok and x.venv == "vllm")
+    card = mv._mib(str(mv.A40_GIB))
+
+    assert abs(one.overhead_mib(card) - two.overhead_mib(card)) < 16
+    assert 4800 < two.overhead_mib(card) < 4900
+
+
+def test_the_summary_takes_the_latest_launch_and_the_need_its_failure_stated():
+    summary = mv.summarise(mv.parse_launches(JOURNAL), "qwen3vl-medieval-german-v3")
+
+    assert summary["gpu_memory_utilization"] == 0.45      # the latest, not the first
+    assert summary["weights_mib"] == 8797
+    assert summary["kv_needed_mib"] == 2304               # same venv, same length
+    assert summary["launches"] == 2
+    assert summary["weights_mib"] + summary["overhead_mib"] + 2304 > int(8797 * 1.6)
+
+
+def test_a_need_stated_for_another_context_length_is_not_borrowed():
+    log = JOURNAL.replace("--gpu-memory-utilization 0.45 --max-model-len 16384",
+                          "--gpu-memory-utilization 0.45 --max-model-len 8192")
+
+    summary = mv.summarise(mv.parse_launches(log), "qwen3vl-medieval-german-v3")
+
+    assert summary["max_model_len"] == 8192 and summary["kv_needed_mib"] is None
+
+
+def test_a_model_never_launched_has_no_summary():
+    assert mv.summarise(mv.parse_launches(JOURNAL), "gemma4-12b-german-xix-v1") is None
+
+
+def test_the_journal_is_read_from_the_user_unit_first(monkeypatch):
+    """The gateway is a `systemctl --user` unit. `journalctl -u` without `--user`
+    reads the system journal, where it never wrote — which is why the only
+    measurement before 12.12. says "no profiling line in the journal"."""
+    calls = []
+
+    class Done:
+        def __init__(self, out):
+            self.stdout = out
+
+    def fake_run(cmd, **_):
+        calls.append(cmd)
+        return Done("Launching vLLM: x" if "--user" in cmd else "")
+
+    monkeypatch.setattr(mv.subprocess, "run", fake_run)
+
+    assert mv.read_journal([]) == "Launching vLLM: x"
+    assert "--user" in calls[0]
+
+
+def test_a_date_is_written_so_that_it_reads_back_as_text():
+    """`measured_at: 2026-12-12` bare is a YAML date, and the schema refuses it
+    (the first journal write did exactly that). The writer quotes what YAML would
+    read as anything but the same string."""
+    import yaml
+
+    out = mv.write_measurement(YAML, "qwen3vl-8b-hebrew",
+                               {"weights_mib": 1, "host": "srv", "measured_at": "2026-12-12"})
+
+    entry = next(m for m in yaml.safe_load(out)["models"] if m["id"] == "qwen3vl-8b-hebrew")
+    assert entry["vram_measured"]["measured_at"] == "2026-12-12"
+    ModelSpec(id="m", engine="vllm", hf_repo="x/y", vram_measured=entry["vram_measured"])

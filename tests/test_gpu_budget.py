@@ -73,7 +73,9 @@ def test_a_free_card_gives_the_model_what_it_asks_for():
     """Plenty free: the size comes from the model, and the card does not enter."""
     budget = plan_gpu_budget(12000, 45000, TOTAL)
     assert budget.utilisation == pytest.approx(12000 * KV_HEADROOM / TOTAL, abs=0.01)
-    assert "KV cache" in budget.reason
+    # The reason shows the arithmetic. It said "weights x 1.6 for KV cache" until
+    # #130 showed vram_mb is not the weights; it names the number it used.
+    assert "vram_mb 12000 x 1.6" in budget.reason
 
 
 def test_a_crowded_card_gives_the_model_what_is_left():
