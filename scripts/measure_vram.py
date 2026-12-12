@@ -46,15 +46,34 @@ to find its floor; this tool will not pretend to have found it.
 On the serving box, against the running gateway, one model at a time (they are
 `lazy` and LRU-evicted, so a second would displace the first):
 
+    python scripts/measure_vram.py --from-journal --write   # past launches, loads nothing
     python scripts/measure_vram.py --model qwen3vl-german-xix-v1
     python scripts/measure_vram.py --all --write     # every vllm entry, in turn
     python scripts/measure_vram.py --report          # what is measured so far
     python scripts/measure_vram.py --check           # CI gate, reads nothing live
 
+`--from-journal` is the one to run first, and on a box that serves traffic the
+only one: every launch the gateway ever made is in its journal with vLLM's own
+account of it, so nothing has to be loaded — and loading a model on the serving
+box evicts whatever a caller is using (tei got 502s from exactly that, 22.09.).
+
 `--write` patches `config/models.yaml` in place, textually, so the file keeps its
 comments. `--check` needs no GPU and no gateway: it re-reads the measurements
-already in the registry and fails when one of them no longer matches the
-`vram_mb` beside it — the drift that would otherwise be discovered by a launch.
+already in the registry and fails when `vram_mb x KV_HEADROOM` no longer buys
+what a measured launch needed — the shortfall that would otherwise be
+discovered by a launch.
+
+## What the journal showed (12.12.2026, 260 launches since 07.08.)
+
+A launch needs its weights, an **overhead** that does not scale with them, and
+the KV cache of one `max_model_len` request. The overhead is the grant
+(`gpu_memory_utilization` x 44.45 GiB, the A40 as vLLM counts it) less weights
+less KV cache, and it repeats to the hundredth of a GiB across launches at
+different utilisations: 4.74 GiB for the 4B Qwen3-VL fine-tunes on vLLM 0.11,
+2.10 for the 4B Qwen3.5 on 0.29, 1.39 for Gemma 4 E4B, 0.49 for Apertus 8B.
+So the issue's plan — `vram_mb` := the weights, times 1.6 — would have broken
+the Qwen3-VL models: 8797 x 1.6 = 14075 MiB against 8797 + 4854 + 2304 = 15955
+needed. They launch today because their `vram_mb` (12000) is not the weights.
 
 ## A caveat worth reading before trusting the split
 
@@ -70,6 +89,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import socket
@@ -123,9 +143,6 @@ WARM_TIMEOUT_S = 300
 #: judged, so it should be visible in the file that judges it.
 KV_HEADROOM = 1.6
 
-#: How far `vram_mb` may sit from the measured weights before `--check` fails.
-#: Mirrors `manager.VRAM_DRIFT_TOLERANCE_MB`.
-DRIFT_TOLERANCE_MB = 256
 
 
 # ── parsing vLLM's own account of its memory ────────────────────────────────
@@ -323,15 +340,158 @@ def resident_total_mib(client) -> tuple[int, int | None, list[int]]:
 def journal_since(when: datetime, unit: str = GATEWAY_UNIT) -> str:
     """The gateway's journal from ``when``, or '' when journalctl cannot say."""
     stamp = when.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        out = subprocess.run(  # noqa: S603
-            ["journalctl", "-u", unit, "--since", stamp, "--no-pager", "-o", "cat"],
-            capture_output=True, text=True, timeout=30, check=False)
-    except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
-        print(f"  journal unreadable ({type(exc).__name__}: {exc}); "
-              "the weights/KV split will be missing", file=sys.stderr)
-        return ""
-    return out.stdout
+    return read_journal(["--since", stamp], unit)
+
+
+def read_journal(extra: list[str], unit: str = GATEWAY_UNIT) -> str:
+    """The gateway's journal, user unit first.
+
+    The gateway runs as a **user** unit on idhefix (`systemctl --user`), and
+    `journalctl -u` without `--user` reads the system journal, where it has never
+    written a line. That is why the one measurement taken before 12.12.2026 says
+    "no profiling line in the journal": the line was there, in the other journal.
+    The system journal stays as the fallback for a box that runs it as a system
+    service.
+    """
+    for scope in (["--user"], []):
+        try:
+            out = subprocess.run(  # noqa: S603
+                ["journalctl", *scope, "-u", unit, *extra, "--no-pager", "-o", "cat"],
+                capture_output=True, text=True, timeout=120, check=False)
+        except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
+            print(f"  journal unreadable ({type(exc).__name__}: {exc}); "
+                  "the weights/KV split will be missing", file=sys.stderr)
+            return ""
+        if out.stdout.strip() and "-- No entries --" not in out.stdout[:200]:
+            return out.stdout
+    return ""
+
+
+# ── launches, one by one ────────────────────────────────────────────────────
+#: The line `manager.start` writes before each `vllm serve`; it opens a launch.
+_LAUNCH = re.compile(r"Launching vLLM: (?P<cmd>.*)$")
+_SERVED_NAME = re.compile(r"--served-model-name[=\s]+(\S+)")
+_UTIL = re.compile(r"--gpu-memory-utilization[=\s]+([\d.]+)")
+_VENV = re.compile(r"\.venvs/([^/\s]+)/bin/vllm")
+#: vLLM's own account of the card (0.2x and later): "(25.72/44.45 GiB".
+_CARD = re.compile(r"Free memory on device \(\s*[\d.]+\s*/\s*([\d.]+)\s*GiB")
+#: What a launch that came up short says it needed.
+_KV_NEEDED = re.compile(r"\(([\d.]+) GiB KV cache is needed")
+_ENGINE_UP = re.compile(r"init engine \(profile, create kv cache", re.IGNORECASE)
+_FAILED = re.compile(r"ValueError|OutOfMemoryError|out of memory|"
+                     r"Engine core initialization failed", re.IGNORECASE)
+
+#: An A40 as vLLM counts it, for launches whose vLLM does not print the card.
+#: Read from 136 launches on idhefix that did (all 44.45 GiB).
+A40_GIB = 44.45
+
+
+@dataclass
+class Launch:
+    """One `vllm serve` as the journal recorded it."""
+
+    model: str
+    venv: str | None
+    utilisation: float | None
+    max_model_len: int | None
+    weights_mib: int | None = None
+    kv_cache_mib: int | None = None
+    kv_needed_mib: int | None = None
+    card_mib: int | None = None
+    failed: bool = False
+    #: Set at vLLM's "init engine ... took" line. After it the launch is up, and a
+    #: ValueError days later in the same journal belongs to a request, not to it.
+    up: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return (not self.failed and self.kv_needed_mib is None
+                and bool(self.weights_mib) and bool(self.kv_cache_mib)
+                and self.utilisation is not None)
+
+    def overhead_mib(self, card_mib: int) -> int | None:
+        """The grant less weights less KV cache, or None for a failed launch."""
+        if not self.ok:
+            return None
+        return int(round(self.utilisation * (self.card_mib or card_mib)
+                         - self.weights_mib - self.kv_cache_mib))
+
+
+def parse_launches(log: str) -> list[Launch]:
+    """Every launch in a stretch of journal, in order.
+
+    A launch runs from its "Launching vLLM" line to the next one. A line that
+    belongs to no launch (the journal before the first) is ignored.
+    """
+    launches: list[Launch] = []
+    for line in log.splitlines():
+        if match := _LAUNCH.search(line):
+            cmd = match.group("cmd")
+            name = _SERVED_NAME.search(cmd)
+            util = _UTIL.search(cmd)
+            mml = _MAX_MODEL_LEN.search(cmd)
+            venv = _VENV.search(cmd)
+            launches.append(Launch(
+                model=name.group(1) if name else "?",
+                venv=venv.group(1) if venv else None,
+                utilisation=float(util.group(1)) if util else None,
+                max_model_len=int(mml.group(1)) if mml else None))
+            continue
+        if not launches:
+            continue
+        cur = launches[-1]
+        if cur.up:
+            continue
+        if _ENGINE_UP.search(line):
+            cur.up = True
+            continue
+        if cur.weights_mib is None and (m := _WEIGHTS_ONLY.search(line)):
+            cur.weights_mib = _mib(m.group(1))
+        if cur.kv_cache_mib is None and (m := _KV_ONLY.search(line)):
+            cur.kv_cache_mib = _mib(m.group(1))
+        if cur.card_mib is None and (m := _CARD.search(line)):
+            cur.card_mib = _mib(m.group(1))
+        if m := _KV_NEEDED.search(line):
+            cur.kv_needed_mib = _mib(m.group(1))
+        if _FAILED.search(line):
+            cur.failed = True
+    return launches
+
+
+def summarise(launches: list[Launch], model_id: str) -> dict | None:
+    """One registry measurement from every launch of ``model_id``, or None.
+
+    The **most recent** successful launch decides weights, KV cache, settings and
+    overhead: a vLLM upgrade changes the overhead (the 4B Qwen3.5 went from 4.7
+    to 2.1 GiB with one), and the box runs what it runs now. The stated KV need
+    comes from the most recent failure in the same venv at the same
+    ``max_model_len`` — a need stated for another context length describes
+    another launch.
+    """
+    mine = [x for x in launches if x.model == model_id]
+    ok = [x for x in mine if x.ok]
+    if not ok:
+        return None
+    last = ok[-1]
+    card = last.card_mib or next((x.card_mib for x in reversed(launches) if x.card_mib),
+                                 _mib(str(A40_GIB)))
+    needed = next((x.kv_needed_mib for x in reversed(mine)
+                   if x.kv_needed_mib and x.venv == last.venv
+                   and x.max_model_len == last.max_model_len), None)
+    same_venv = [x.overhead_mib(card) for x in ok if x.venv == last.venv][-10:]
+    spread = max(same_venv) - min(same_venv)
+    return {
+        "weights_mib": last.weights_mib,
+        "overhead_mib": last.overhead_mib(card),
+        "kv_cache_mib": last.kv_cache_mib,
+        "kv_needed_mib": needed,
+        "max_model_len": last.max_model_len,
+        "gpu_memory_utilization": last.utilisation,
+        "card_mib": card,
+        "launches": len(ok),
+        "note": (f"vLLM from .venvs/{last.venv}; overhead over the last "
+                 f"{len(same_venv)} launches in it varies by {spread} MiB"),
+    }
 
 
 # ── the registry ────────────────────────────────────────────────────────────
@@ -424,7 +584,11 @@ def _scalar(value) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     text = str(value)
-    return text if re.fullmatch(r"[A-Za-z0-9_.:+\-]+", text) else json.dumps(text)
+    # Bare only when YAML reads it back as this same string: 2026-12-12 bare is a
+    # date, and the schema's `measured_at: str` refuses a date (it did, 12.12.).
+    if re.fullmatch(r"[A-Za-z0-9_.:+\-]+", text) and yaml.safe_load(text) == text:
+        return text
+    return json.dumps(text)
 
 
 # ── the three modes ─────────────────────────────────────────────────────────
@@ -439,88 +603,140 @@ def measure(model_id: str, gateway: str, api_key: str | None, gpu_hint: int | No
         time.sleep(2)
         total, gpu, pids = resident_total_mib(client)
 
-    profile = parse_profile(journal_since(started))
-    if profile.source is None:
-        print("  no vLLM memory-profiling line in the journal — "
-              "recording the total only, weights/KV left null", file=sys.stderr)
+    log = journal_since(started)
+    summary = summarise(parse_launches(log), model_id)
+    if summary is None:
+        # No launch line (the model was already resident) or a wording we do not
+        # know: fall back to whatever split the stretch of journal carries.
+        profile = parse_profile(log)
+        if profile.source is None:
+            print("  no vLLM memory-profiling line in the journal — "
+                  "recording the total only, weights/KV left null", file=sys.stderr)
+        summary = {
+            "weights_mib": profile.weights_mib,
+            "kv_cache_mib": profile.kv_cache_mib,
+            "max_model_len": profile.max_model_len,
+            "gpu_memory_utilization": profile.gpu_memory_utilization,
+            "note": None if profile.source else "no profiling line in the journal",
+        }
 
     return {
         "total_mib": total,
-        "weights_mib": profile.weights_mib,
-        "kv_cache_mib": profile.kv_cache_mib,
-        "max_model_len": profile.max_model_len,
-        "gpu_memory_utilization": profile.gpu_memory_utilization,
+        **summary,
         "host": socket.gethostname(),
         "measured_at": started.date().isoformat(),
         "gpu": gpu if gpu is not None else gpu_hint,
-        "note": None if profile.source else "no profiling line in the journal",
+        "source": "warm",
         "_pids": pids,
     }
 
 
+def from_journal(models: list[dict]) -> dict[str, dict]:
+    """A measurement for every registered vLLM model the journal has launched.
+
+    Loads nothing. The date is the day of the run, not of the launches: the
+    figures describe the vLLM the box runs now (see :func:`summarise`).
+    """
+    launches = parse_launches(read_journal([]))
+    print(f"{len(launches)} launches in the journal")
+    results = {}
+    for spec in models:
+        if spec.get("engine") != "vllm":
+            continue
+        summary = summarise(launches, spec["id"])
+        if summary is None:
+            continue
+        results[spec["id"]] = {
+            **summary,
+            "host": socket.gethostname(),
+            "measured_at": datetime.now(timezone.utc).date().isoformat(),
+            "gpu": spec.get("gpu_affinity"),
+            "source": "journal",
+        }
+    return results
+
+
+def _needed(measured: dict) -> tuple[int | None, bool]:
+    """``(MiB a launch needs, whether the KV term is in it)`` — see
+    ``registry.VramMeasurement.needed_mib``, restated for the same reason as
+    :data:`KV_HEADROOM`."""
+    weights, overhead = measured.get("weights_mib"), measured.get("overhead_mib")
+    if weights is None or overhead is None:
+        return None, False
+    kv = measured.get("kv_needed_mib")
+    return weights + overhead + (kv or 0), kv is not None
+
+
 def report(models: list[dict]) -> None:
-    print(f"{'model':<38} {'vram_mb':>8} {'weights':>8} {'kv':>8} {'ratio':>6}  source")
+    print(f"{'model':<44} {'vram_mb':>7} {'weights':>7} {'overh.':>6} {'KV need':>7} "
+          f"{'needs':>6} {'buys':>6} {'min vram_mb':>11}  source")
     for spec in models:
         measured = spec.get("vram_measured")
-        # An entry without vram_mb prints a dash, not a 0 (#214): nobody said.
-        declared = spec.get("vram_mb") or "—"
+        declared = spec.get("vram_mb")
         if not measured:
-            print(f"{spec['id']:<38} {declared:>8} "
-                  f"{'—':>8} {'—':>8} {'—':>6}  estimate, never measured")
+            print(f"{spec['id']:<44} {declared or '—':>7} {'—':>7} {'—':>6} {'—':>7} "
+                  f"{'—':>6} {'—':>6} {'—':>11}  estimate, never measured")
             continue
-        weights = measured.get("weights_mib")
-        kv = measured.get("kv_cache_mib")
-        ratio = f"{(weights + kv) / weights:.2f}" if weights and kv else "—"
-        print(f"{spec['id']:<38} {declared:>8} "
-              f"{weights or '—':>8} {kv or '—':>8} {ratio:>6}  "
-              f"{measured.get('measured_at')} {measured.get('host')}")
-    print(f"\nKV_HEADROOM in manager.py is {KV_HEADROOM}. The ratio column is "
-          "(weights + KV) / weights as it came out on a successful launch — an\n"
-          "upper bound on what the model needed, not the need. A ratio well under "
-          f"{KV_HEADROOM} means the launch was granted more than it used;\na ratio "
-          "at or above it means the multiplier has no margin left for that model.")
+        needed, complete = _needed(measured)
+        buys = int(declared * KV_HEADROOM) if declared else None
+        least = (f"{math.ceil(needed / KV_HEADROOM)}{'' if complete else '+'}"
+                 if needed else "—")
+        flag = "  SHORT" if needed and buys is not None and buys < needed else ""
+        print(f"{spec['id']:<44} {declared or '—':>7} "
+              f"{measured.get('weights_mib') or '—':>7} {measured.get('overhead_mib') or '—':>6} "
+              f"{measured.get('kv_needed_mib') or '—':>7} "
+              f"{(str(needed) + ('' if complete else '+')) if needed else '—':>6} "
+              f"{buys or '—':>6} {least:>11}  "
+              f"{measured.get('measured_at')} {measured.get('host')} "
+              f"{measured.get('source') or ''}{flag}")
+    print(f"""
+needs = weights + overhead + the KV cache vLLM said one max_model_len request needs;
+a '+' means no launch of that model ever failed and said it, so the figure is a
+floor. buys = vram_mb x {KV_HEADROOM} (KV_HEADROOM). min vram_mb = needs / {KV_HEADROOM}.""")
 
 
 def check(models: list[dict]) -> int:
-    """Fail when a measured entry and its ``vram_mb`` have drifted apart.
+    """Fail when ``vram_mb x KV_HEADROOM`` no longer buys a measured launch.
 
-    Deliberately silent about unmeasured entries. Failing on those would mean
-    failing every build until somebody gets to the GPU box, and a gate that is
-    red for a reason nobody can act on today stops being read — which is how the
-    blanket "rough estimates" comment survived a year.
+    That is the property the number exists for. Until 12.12.2026 this compared
+    ``vram_mb`` with the weights and failed on a difference either way; the
+    journal showed that a ``vram_mb`` equal to the weights is precisely what
+    would break the Qwen3-VL launches (see the module note), so a larger number
+    is not drift but the margin that keeps them alive.
+
+    Deliberately silent about unmeasured entries, and about measured ones whose
+    overhead is unknown: failing on those would mean a gate that is red for a
+    reason no commit can fix, and a gate like that stops being read — which is how
+    the blanket "rough estimates" comment survived a year.
     """
     problems: list[str] = []
-    measured_count = 0
+    judged = 0
     for spec in models:
         measured = spec.get("vram_measured")
         if not measured:
             continue
-        measured_count += 1
-        weights = measured.get("weights_mib")
-        # A measured entry that declares nothing is as under-declared as one
-        # declaring 0 was: the launch sizes it from the fallback, not the weights.
-        declared = spec.get("vram_mb") or 0
-        if weights is None:
+        needed, complete = _needed(measured)
+        if needed is None:
             continue
-        drift = weights - declared
-        if abs(drift) > DRIFT_TOLERANCE_MB:
-            direction = ("under-declared — every launch sizes this model from a "
-                         "number smaller than its weights"
-                         if drift > 0 else "over-declared — launches are refused "
-                         "and residents evicted for memory this model does not use")
+        judged += 1
+        declared = spec.get("vram_mb") or 0
+        buys = int(declared * KV_HEADROOM)
+        if buys < needed:
             problems.append(
-                f"  {spec['id']}: vram_mb {declared}, measured weights {weights} "
-                f"({drift:+d} MiB) — {direction}")
+                f"  {spec['id']}: vram_mb {declared} x {KV_HEADROOM} buys {buys} MiB, "
+                f"a launch needs{'' if complete else ' at least'} {needed} "
+                f"({needed - buys} short) — vram_mb must be at least "
+                f"{math.ceil(needed / KV_HEADROOM)}")
 
     if problems:
-        print("vram_mb no longer matches what was measured:")
+        print("vram_mb no longer buys what a measured launch needs:")
         print("\n".join(problems))
-        print("\nRe-run `python scripts/measure_vram.py --model <id>` on the "
-              "serving box, or correct vram_mb to the measured weights.")
+        print("\nRaise vram_mb, or re-measure (`python scripts/measure_vram.py "
+              "--from-journal --write` on the serving box) if the model changed.")
         return 1
-    print(f"{measured_count} measured entr{'y' if measured_count == 1 else 'ies'}, "
-          f"all within {DRIFT_TOLERANCE_MB} MiB of their vram_mb "
-          f"({len(models) - measured_count} still estimated)")
+    print(f"{judged} measured entr{'y' if judged == 1 else 'ies'} judged, every vram_mb "
+          f"x {KV_HEADROOM} covers what its launch needs "
+          f"({len(models) - judged} not judged: unmeasured or overhead unknown)")
     return 0
 
 
@@ -531,6 +747,9 @@ def main() -> int:
                         help="every vllm entry, one after another")
     parser.add_argument("--write", action="store_true",
                         help="patch config/models.yaml with the result")
+    parser.add_argument("--from-journal", action="store_true",
+                        help="every registered vLLM model the gateway journal has "
+                             "launched; loads nothing")
     parser.add_argument("--report", action="store_true",
                         help="what is measured so far; reads nothing live")
     parser.add_argument("--check", action="store_true",
@@ -553,12 +772,30 @@ def main() -> int:
         report(models)
         return 0
 
+    if args.from_journal:
+        results = from_journal(models)
+        for model_id, result in results.items():
+            needed, complete = _needed(result)
+            print(f"{model_id}: weights {result['weights_mib']}, overhead "
+                  f"{result['overhead_mib']}, KV need {result['kv_needed_mib']} -> "
+                  f"needs {'' if complete else '>= '}{needed} MiB "
+                  f"({result['launches']} launches)")
+        if args.write:
+            text = REGISTRY.read_text(encoding="utf-8")
+            for model_id, result in results.items():
+                text = write_measurement(text, model_id, result)
+            REGISTRY.write_text(text, encoding="utf-8")
+            print(f"written into {REGISTRY.name}")
+        else:
+            print("\nNothing written. Re-run with --write to put these in the registry.")
+        return 0
+
     if args.all:
         targets = [m["id"] for m in models if m.get("engine") == "vllm"]
     elif args.model:
         targets = [args.model]
     else:
-        parser.error("pass --model, --all, --report or --check")
+        parser.error("pass --from-journal, --model, --all, --report or --check")
         return 2
 
     results = {}

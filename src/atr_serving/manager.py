@@ -148,11 +148,14 @@ def served_hf_revision(spec: ModelSpec, settings: Settings, *, loaded: bool,
                          loaded=loaded, env=env)
 
 
-#: What the registry's ``vram_mb`` does **not** cover. It is the size of the
-#: weights; vLLM also wants a KV cache, activation scratch and captured CUDA
-#: graphs out of the same allocation. 1.6x is what the three German-XIX failures
-#: on idhefix cost to find: at 1.0x (12 000 MB of 45 516) vLLM loaded the weights
-#: and then died computing a KV cache of 2.22 GiB against the 2.25 GiB it needed.
+#: What ``vram_mb`` is multiplied by to size a launch. 1.6x is what the three
+#: German-XIX failures on idhefix cost to find: at 1.0x (12 000 MB of 45 516) vLLM
+#: loaded the weights and then died computing a KV cache of 2.22 GiB against the
+#: 2.25 GiB it needed. It was fitted with ``vram_mb`` = 12000 for weights of
+#: 8797 MiB, i.e. 2.18x the weights, and it holds only for that kind of number:
+#: what a launch needs beyond the weights is mostly an overhead that does not
+#: scale with them (#130; ``registry.VramMeasurement``). Applied to the weights
+#: themselves, 1.6x leaves a 4B Qwen3-VL on vLLM 0.11 1.9 GiB short.
 KV_HEADROOM = 1.6
 
 #: Below this there is no point starting. 1.15x leaves a KV cache that holds a
@@ -256,47 +259,44 @@ def plan_gpu_budget(
     else:
         reason = (
             f"{utilisation} = {int(granted_mb)} of {total_mb} MiB "
-            f"({vram_mb} MiB weights x {headroom} for KV cache), {free_mb} MiB free"
+            f"(vram_mb {vram_mb} x {headroom}), {free_mb} MiB free"
         )
     return Budget(utilisation, reason)
 
 
-def vram_provenance(spec: ModelSpec) -> str:
-    """Where ``spec.vram_mb`` came from, as the launch log should say it (#130).
+def vram_provenance(spec: ModelSpec, headroom: float = KV_HEADROOM) -> str:
+    """Where ``spec.vram_mb`` came from, and whether it is enough (#130).
 
     The sizing line is the one place a human sees this number in anger, and until
-    now it read the same whether the value had been measured on this card or
-    typed from memory. Both failures the estimate causes are quiet — too low and
-    vLLM dies a minute in computing a KV cache, too high and a resident model is
-    evicted for nothing — so the line has to carry its own provenance rather than
-    send the reader to a YAML comment.
+    #130 it read the same whether the value had been measured or typed from
+    memory. Both failures the number causes are quiet — too low and vLLM dies a
+    minute in computing a KV cache, too high and a resident model is evicted for
+    nothing — so the line carries its own provenance and, where a measurement
+    says what a launch needs, whether ``vram_mb x headroom`` buys it.
+
+    Not a refusal: a stale registry entry must not ground the host. The line says
+    it so that the next failure explains itself.
     """
     measured = spec.vram_measured
     if measured is None:
         return "vram_mb is an estimate, never measured (#130)"
     where = f"measured {measured.measured_at} on {measured.host}"
-    if measured.weights_mib is None:
-        return where
+    needed = measured.needed_mib()
+    if needed is None:
+        if measured.weights_mib is None:
+            return where
+        return f"{where}: {measured.weights_mib} MiB of weights, overhead unknown"
+    parts = (f"weights {measured.weights_mib} + overhead {measured.overhead_mib}"
+             + (f" + KV {measured.kv_needed_mib}" if measured.kv_needed_mib else ""))
+    floor = "" if measured.needed_is_complete() else " at least"
     if spec.vram_mb is None:
-        # Measured, but the registry entry never took the number over: the
-        # arithmetic above ran on the configured fallback, not on these weights.
-        return (f"{where}: {measured.weights_mib} MiB of weights, and the registry "
-                "declares no vram_mb — the budget used the fallback")
-    drift = measured.weights_mib - spec.vram_mb
-    if abs(drift) <= VRAM_DRIFT_TOLERANCE_MB:
-        return f"{where}: {measured.weights_mib} MiB of weights"
-    # The registry says one thing and the card said another. Not an error here —
-    # refusing a launch over a stale registry entry would ground the host — but
-    # the sentence has to name it, because the arithmetic above used the stale
-    # number.
-    return (f"{where}: {measured.weights_mib} MiB of weights, "
-            f"{drift:+d} MiB against the registry's {spec.vram_mb}")
-
-
-#: How far ``vram_mb`` may sit from the measured weights before the launch line
-#: calls it out. A merge writes slightly different padding run to run; 256 MiB is
-#: below what the 1.6 multiplier absorbs and above that noise.
-VRAM_DRIFT_TOLERANCE_MB = 256
+        return (f"{where}: a launch needs{floor} {needed} MiB ({parts}), and the "
+                "registry declares no vram_mb — the budget used the fallback")
+    buys = int(spec.vram_mb * headroom)
+    if buys >= needed:
+        return f"{where}: needs{floor} {needed} MiB ({parts}); vram_mb buys {buys}"
+    return (f"{where}: needs{floor} {needed} MiB ({parts}), but vram_mb "
+            f"{spec.vram_mb} x {headroom} buys only {buys} — {needed - buys} MiB short")
 
 
 def gpu_budget(spec: ModelSpec, gpu: int, settings: Settings) -> Budget:
@@ -327,10 +327,10 @@ def gpu_budget(spec: ModelSpec, gpu: int, settings: Settings) -> Budget:
             f"{spec.id} needs at least {int((spec.vram_mb or 0) * MIN_HEADROOM)} MiB on gpu "
             f"{gpu}, which has {free_mb} of {total_mb} MiB free "
             f"(reserving {settings.vllm_vram_reserve_mb} MiB; "
-            f"{vram_provenance(spec)}). Free the card — "
+            f"{vram_provenance(spec, settings.vllm_vram_headroom)}). Free the card — "
             "`GET /gpu` names what is holding it — or evict a resident model."
         )
-    return Budget(budget.utilisation, f"{budget.reason} [{vram_provenance(spec)}]")
+    return Budget(budget.utilisation, f"{budget.reason} [{vram_provenance(spec, settings.vllm_vram_headroom)}]")
 
 
 @dataclass(frozen=True)

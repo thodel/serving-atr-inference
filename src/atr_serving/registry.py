@@ -20,51 +20,85 @@ Engine = Literal["vllm", "trocr", "kraken", "party"]
 
 
 class VramMeasurement(BaseModel):
-    """What one warm vLLM actually held, and under which conditions (#130).
+    """What vLLM held for this model on a real launch, and under which conditions (#130).
 
     ``vram_mb`` is an input to arithmetic — :func:`atr_serving.manager.plan_gpu_budget`
-    multiplies it by 1.6 to size every launch. This is an observation. They are
-    kept apart because a number somebody guessed and a number somebody measured
-    have to be distinguishable at a glance, and until #130 they were not: the
-    registry carried one blanket comment saying every value was rough, which
-    stayed true and stopped being read.
+    multiplies it by :data:`~atr_serving.manager.KV_HEADROOM` to size every launch.
+    This is an observation. They are kept apart because a number somebody guessed
+    and a number somebody measured have to be distinguishable at a glance, and
+    until #130 they were not.
 
-    **What ``total_mib`` is not.** ``nvidia-smi --query-compute-apps`` against a
-    running vLLM reports what the process was *granted*, not what it needs: vLLM
-    claims ``gpu_memory_utilization`` of the card and fills the remainder with KV
-    cache. Measuring only that would produce a number that moves with the
-    launcher's own arithmetic — a circle. The figure that belongs in ``vram_mb``
-    is :attr:`weights_mib`, which is fixed by the checkpoint, and the figure that
-    calibrates the 1.6 multiplier is :attr:`kv_cache_mib` beside it.
+    **What a launch needs** (:meth:`needed_mib`) is three parts, and only one of
+    them scales with the weights: the weights themselves, what vLLM holds besides
+    weights and KV cache (activation peak, CUDA graphs, its own context — about
+    4.7 GiB for a 4B Qwen3-VL on vLLM 0.11, about 2.1 GiB for a 4B Qwen3.5 on
+    0.29, measured on idhefix 12.12.2026), and the KV cache one request of
+    ``max_model_len`` tokens takes. That is why ``vram_mb`` is **not** the weights:
+    a multiplier on the weights alone undersizes every model whose overhead is
+    large. ``vram_mb`` is the planning number, and this block says whether it is
+    large enough.
+
+    **What ``total_mib`` is not.** ``nvidia-smi`` against a running vLLM reports
+    what the process was *granted*, which the launcher computed itself. It is a
+    cross-check, never an input.
     """
 
     #: ``nvidia-smi`` against the vLLM pid and its descendants once the model is
-    #: warm. A cross-check on the grant, not a requirement — see the class note.
-    total_mib: int
-    #: The checkpoint on the card, from vLLM's own memory-profiling line. This is
-    #: what ``vram_mb`` should equal. None when the log carried no line this
-    #: version knows how to read: a wording we cannot parse is not a licence to
-    #: invent a split.
+    #: warm. None for a measurement read from the journal of past launches.
+    total_mib: int | None = None
+    #: The checkpoint on the card, from vLLM's "Model loading took" line. None when
+    #: the log carried no line this version knows how to read: a wording we cannot
+    #: parse is not a licence to invent a split.
     weights_mib: int | None = None
-    #: What was left for the KV cache at this ``max_model_len``. Divided by
-    #: :attr:`weights_mib` it is the real multiplier, against the 1.6 that
-    #: ``manager.KV_HEADROOM`` guesses from one model.
+    #: What was left for the KV cache at this ``max_model_len`` on that launch —
+    #: what was left over, an upper bound on the need, not the need itself.
     kv_cache_mib: int | None = None
+    #: The grant less weights less KV cache: ``gpu_memory_utilization`` x the card
+    #: as vLLM counts it, minus the two above. Constant per model and vLLM
+    #: version across launches at different utilisations, which is what makes it
+    #: a property of the model rather than of one launch.
+    overhead_mib: int | None = None
+    #: The KV cache one request of ``max_model_len`` needs, as vLLM stated it when
+    #: a launch came up short ("2.25 GiB KV cache is needed"). Only a failed launch
+    #: says this; None means no launch of this model ever failed that way.
+    kv_needed_mib: int | None = None
     #: The two settings without which the numbers above describe nothing
     #: repeatable. ``max_model_len`` decides the KV cache; the utilisation
     #: decides how much room there was for one.
     max_model_len: int | None = None
     gpu_memory_utilization: float | None = None
+    #: The card's memory as vLLM counts it (44.45 GiB on an A40, less than
+    #: ``nvidia-smi``'s 46068 MiB). The utilisation is a fraction of this.
+    card_mib: int | None = None
+    #: How many successful launches of this model the journal held. One launch is
+    #: an anecdote; the overhead is trusted because it repeats.
+    launches: int | None = None
     #: Where and when. An A40 measurement does not transfer to another card, and
     #: a merged checkpoint can be re-merged.
     host: str
     measured_at: str
     #: The card index the measurement ran on, for the same reason.
     gpu: int | None = None
+    #: ``warm`` (a model loaded for the purpose) or ``journal`` (read back from
+    #: the gateway's journal of launches that happened anyway).
+    source: str | None = None
     #: Free text from the operator — a re-merge, a vLLM upgrade, anything that
     #: explains a number that does not match its neighbours.
     note: str | None = None
 
+    def needed_mib(self) -> int | None:
+        """The smallest grant a launch at :attr:`max_model_len` survives, or None.
+
+        Weights + overhead + the stated KV need. Without a stated need the KV term
+        is left out, so the figure is a floor a launch certainly needs, not one it
+        certainly survives — :meth:`needed_is_complete` says which.
+        """
+        if self.weights_mib is None or self.overhead_mib is None:
+            return None
+        return self.weights_mib + self.overhead_mib + (self.kv_needed_mib or 0)
+
+    def needed_is_complete(self) -> bool:
+        return self.needed_mib() is not None and self.kv_needed_mib is not None
 
 
 class ModelSpec(BaseModel):
@@ -105,7 +139,12 @@ class ModelSpec(BaseModel):
     languages: list[str] = Field(default_factory=list)
     scripts: list[str] = Field(default_factory=list)
     centuries: list[int] = Field(default_factory=list)
-    #: The weights in MiB, or None when nobody has said (#214). Until #214 the
+    #: The planning number in MiB that every vLLM launch multiplies by
+    #: ``manager.KV_HEADROOM`` (#127), or None when nobody has said (#214). It
+    #: started as "the weights" and is not: a model needs its weights plus an
+    #: overhead that does not scale with them plus a KV cache, so for a 4B
+    #: Qwen3-VL on vLLM 0.11 the weights x 1.6 come up 1.9 GiB short (#130,
+    #: :class:`VramMeasurement`). Until #214 the
     #: default was ``0``, and ``/models`` showed that 0 to every consumer while
     #: the arithmetic below already read ``<= 0`` as "no vram_mb in the registry":
     #: one field, two meanings, and each reader guessing which. A 0 read from a

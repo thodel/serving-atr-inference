@@ -670,11 +670,14 @@ def restore_dropped_base_tensors(base_model: str, out_dir: Path,
 # the number exists — and until #216 it printed DONE and dropped it, leaving every
 # merged VLM on the launcher's 0.70 fallback and `/models` answering null for it.
 #
-# `vram_mb` is the weights in MiB by the registry's own definition (the header of
-# config/models.yaml, `VramMeasurement`): the checkpoint on the card, on top of
-# which vLLM adds its KV cache. After the merge that is the sum of the weight
-# files in the output directory, rounded up — the rule the trainer applies to a
-# kraken or trocr model at registration (`atr_training.registration.weights_mib`).
+# What is written is the weights in MiB: the sum of the weight files in the output
+# directory, rounded up — the rule the trainer applies to a kraken or trocr model
+# at registration (`atr_training.registration.weights_mib`). Since #130 (12.12.2026)
+# that is known to be a FLOOR, not the planning number `vram_mb` has to be: a 4B
+# Qwen3-VL on vLLM 0.11 needs weights + 4.7 GiB overhead + KV cache, and its
+# weights x 1.6 come up 1.9 GiB short. A merged Qwen3.5 (overhead 2.1 GiB) fits.
+# After the first launch, `measure_vram.py --from-journal --write` and `--check`
+# say whether the number buys the launch.
 
 #: The globs that count as weights: the same ones `merged_state` requires.
 WEIGHT_GLOBS: tuple[str, ...] = dict(REQUIRED_ARTIFACTS)["weights"]

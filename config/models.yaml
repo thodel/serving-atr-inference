@@ -7,21 +7,24 @@
 #
 # residency:  pinned = always resident; lazy = load on first request, LRU-evict.
 # gpu_affinity: fixed GPU index, or null = ModelManager decides.
-# vram_mb: the weights, in MiB. Since #127 it sizes every vLLM launch —
+# vram_mb: the planning number, in MiB. Since #127 it sizes every vLLM launch —
 #   `--gpu-memory-utilization = min(vram_mb x 1.6, free - 2048) / total` — so a
 #   wrong value fails in both directions: too low and vLLM dies computing a KV
 #   cache a minute into the load, too high and a launch is refused or a resident
 #   model evicted for nothing.
 #
-#   Most values below are estimates (#130). An entry that HAS been measured
-#   carries `vram_measured:` beside it, with the host and date; absence of that
-#   block means the number is somebody's guess. Measure one with
+#   It is NOT the weights (#130). A launch needs its weights + an overhead that
+#   does not scale with them (4.7 GiB for a 4B Qwen3-VL on vLLM 0.11, 2.1 for a
+#   4B Qwen3.5 on 0.29) + the KV cache of one max_model_len request, so the
+#   weights x 1.6 leave a 4B Qwen3-VL 1.9 GiB short. An entry that has been
+#   measured carries `vram_measured:` beside it; absence of that block means the
+#   number is somebody's guess. On the serving box, without loading anything:
 #
-#       python scripts/measure_vram.py --model <id> --write
+#       python scripts/measure_vram.py --from-journal --write
 #
-#   on the serving box, against the running gateway. `--report` shows what is
-#   measured so far; `--check` (also a test) fails when a measured entry and its
-#   vram_mb have drifted apart.
+#   reads every launch from the gateway's journal. `--report` shows what each
+#   launch needs and what vram_mb buys; `--check` (also a test) fails when
+#   vram_mb x 1.6 no longer covers a measured need.
 #
 # idhefix placement (see docs/idhefix-environment.md): GPU 0 is SHARED with a
 # live RAG service (~10 GB), GPU 1 is free. Default everything to GPU 1; the
@@ -126,11 +129,19 @@ models:
     centuries: [19]
     vram_mb: 12000
     vram_measured:
-      total_mib: 15214
+      weights_mib: 8797
+      overhead_mib: 4854
+      kv_cache_mib: 3645
+      kv_needed_mib: 2304
+      max_model_len: 16384
+      gpu_memory_utilization: 0.38
+      card_mib: 45517
+      launches: 7
+      note: "vLLM from .venvs/vllm; overhead over the last 7 launches in it varies by 4 MiB"
       host: srv
-      measured_at: "2026-09-29"
+      measured_at: "2026-12-12"
       gpu: 1
-      note: "no profiling line in the journal"
+      source: journal
     residency: lazy
     gpu_affinity: 1
     training_datasets:
@@ -170,6 +181,19 @@ models:
     scripts: [Kurrent]
     centuries: [19]
     vram_mb: 12000
+    vram_measured:
+      weights_mib: 8797
+      overhead_mib: 4806
+      kv_cache_mib: 5059
+      max_model_len: 8192
+      gpu_memory_utilization: 0.41
+      card_mib: 45517
+      launches: 4
+      note: "vLLM from .venvs/vllm; overhead over the last 4 launches in it varies by 52 MiB"
+      host: srv
+      measured_at: "2026-12-12"
+      gpu: 1
+      source: journal
     residency: lazy
     gpu_affinity: 1
     training_datasets:
@@ -219,6 +243,19 @@ models:
     scripts: [Kurrent]
     centuries: [19]
     vram_mb: 12000
+    vram_measured:
+      weights_mib: 8817
+      overhead_mib: 2155
+      kv_cache_mib: 7690
+      max_model_len: 8192
+      gpu_memory_utilization: 0.41
+      card_mib: 45517
+      launches: 72
+      note: "vLLM from .venvs/vllm-next; overhead over the last 10 launches in it varies by 0 MiB"
+      host: srv
+      measured_at: "2026-12-12"
+      gpu: 1
+      source: journal
     residency: lazy
     gpu_affinity: 1
     training_datasets:
@@ -274,6 +311,19 @@ models:
     scripts: [Kurrent]
     centuries: [19]
     vram_mb: 15300
+    vram_measured:
+      weights_mib: 14961
+      overhead_mib: 1427
+      kv_cache_mib: 7281
+      max_model_len: 8192
+      gpu_memory_utilization: 0.52
+      card_mib: 45517
+      launches: 1
+      note: "vLLM from .venvs/vllm-next; overhead over the last 1 launches in it varies by 0 MiB"
+      host: srv
+      measured_at: "2026-12-12"
+      gpu: 1
+      source: journal
     residency: lazy
     gpu_affinity: 1
     training_datasets:
@@ -344,6 +394,19 @@ models:
     scripts: [Kurrent]
     centuries: [16, 17, 18, 19]
     vram_mb: 12000
+    vram_measured:
+      weights_mib: 8817
+      overhead_mib: 2155
+      kv_cache_mib: 7690
+      max_model_len: 8192
+      gpu_memory_utilization: 0.41
+      card_mib: 45517
+      launches: 77
+      note: "vLLM from .venvs/vllm-next; overhead over the last 10 launches in it varies by 0 MiB"
+      host: srv
+      measured_at: "2026-12-12"
+      gpu: 1
+      source: journal
     residency: lazy
     gpu_affinity: 1
     training_datasets:
@@ -460,6 +523,19 @@ models:
     scripts: [Kurrent]
     centuries: [15, 16, 17]
     vram_mb: 12000
+    vram_measured:
+      weights_mib: 8797
+      overhead_mib: 4806
+      kv_cache_mib: 5059
+      max_model_len: 8192
+      gpu_memory_utilization: 0.41
+      card_mib: 45517
+      launches: 7
+      note: "vLLM from .venvs/vllm; overhead over the last 7 launches in it varies by 59 MiB"
+      host: srv
+      measured_at: "2026-12-12"
+      gpu: 1
+      source: journal
     residency: lazy
     gpu_affinity: 1
     training_datasets:
@@ -1352,6 +1428,19 @@ models:
     centuries: []
     max_pixels: 1960000
     vram_mb: 18000       # 17.2 GB bf16 LM + 1.2 GB fp32 vision/audio tokenizers; peak ~30 GiB with a page in the encoder
+    vram_measured:
+      weights_mib: 17644
+      overhead_mib: 1269
+      kv_cache_mib: 9308
+      max_model_len: 8192
+      gpu_memory_utilization: 0.62
+      card_mib: 45517
+      launches: 12
+      note: "vLLM from .venvs/vllm-apertus; overhead over the last 10 launches in it varies by 840 MiB"
+      host: srv
+      measured_at: "2026-12-12"
+      gpu: 1
+      source: journal
     residency: lazy
     gpu_affinity: 1
 
@@ -1386,6 +1475,19 @@ models:
     centuries: []
     max_pixels: 1960000
     vram_mb: 18000
+    vram_measured:
+      weights_mib: 17644
+      overhead_mib: 501
+      kv_cache_mib: 10076
+      max_model_len: 8192
+      gpu_memory_utilization: 0.62
+      card_mib: 45517
+      launches: 1
+      note: "vLLM from .venvs/vllm-apertus; overhead over the last 1 launches in it varies by 0 MiB"
+      host: srv
+      measured_at: "2026-12-12"
+      gpu: 1
+      source: journal
     residency: lazy
     gpu_affinity: 1
   # Strips (training-atr-models#317): four consecutive lines of one region per

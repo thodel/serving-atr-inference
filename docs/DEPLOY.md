@@ -214,19 +214,35 @@ The launcher therefore computes the fraction for each launch, from the registry'
 
 `min(vram_mb × 1.6, free − 2048 MiB) / total`, rounded down to two decimals
 
-The ×1.6 covers the KV cache, activation scratch space and CUDA graphs, which
-`vram_mb` does not include. Both numbers are estimates: the ×1.6 was fitted to
-one model, and no `vram_mb` in the registry was ever measured against a card
-(#130). `scripts/measure_vram.py` is how one gets measured —
+A launch needs three things out of that grant: the weights, an **overhead** that
+does not scale with them (activation peak, CUDA graphs, vLLM's own context) and
+the KV cache of one `max_model_len` request. Read from 288 launches in the
+gateway's journal on 12.12.2026 (#130):
+
+| model | vLLM | weights | overhead | KV need | needs | `vram_mb` × 1.6 |
+|---|---|---|---|---|---|---|
+| 4B Qwen3-VL fine-tunes | 0.11 | 8797 | 4806–4854 | 2304 at 16384 | 15955 | 19200 |
+| 4B Qwen3.5 fine-tunes | 0.29 | 8817 | 2155 | ≤ 7690 at 8192 | ≥ 10972 | 19200 |
+| Gemma 4 E4B | 0.29 | 14961 | 1427 | ? | ≥ 16388 | 24480 |
+| Apertus 1.5 8B | apertus | 17644 | 501–1269 | ? | ≥ 18913 | 28800 |
+
+(MiB; the A40 counts as 44.45 GiB to vLLM.) So `vram_mb` is **not** the weights:
+set to the weights, the Qwen3-VL models would get 14075 MiB and fail exactly as on
+2026-09-14. Every `vram_mb` in the registry covers its launch today because none of
+them is the weights. `scripts/measure_vram.py` keeps this measured —
 
 ```bash
 # From the gateway venv: the script needs httpx, pillow and pyyaml, and it reads
 # the port and the API key out of `Settings` (so out of `.env`) rather than
 # taking them on the command line. idhefix has no `python`, only `python3`.
-.venvs/gateway/bin/python scripts/measure_vram.py --model qwen3vl-german-xix-v1 --write
-.venvs/gateway/bin/python scripts/measure_vram.py --report   # what is measured so far
+.venvs/gateway/bin/python scripts/measure_vram.py --from-journal --write  # loads nothing
+.venvs/gateway/bin/python scripts/measure_vram.py --report   # needs vs what vram_mb buys
 python3 scripts/measure_vram.py --check                      # needs no gateway
 ```
+
+`--from-journal` is the one to use on a box that serves traffic: loading a model
+for a measurement evicts whatever a caller is using. `--model <id> --write` still
+warms one model and measures it live, for a model the journal has never seen.
 
 Straight after `systemctl --user restart atr-gateway` the port is not open yet:
 `create_app` calls `RegistryWatch.start`, which blocks on the share for up to
@@ -244,15 +260,18 @@ measured entry carries `vram_measured:` in `config/models.yaml`, and the launch
 line then says so:
 
 ```
-vLLM qwen3vl-german-xix-v1 gpu budget: 0.42 = 19200 of 45516 MiB
-  (12000 MiB weights x 1.6 for KV cache), 31047 MiB free
-  [measured 2026-09-26 on idhefix: 8521 MiB of weights, -3479 MiB against the registry's 12000]
-``` The 2048 MiB stays with the card. Every launch logs the
+vLLM qwen3vl-german-xix-v1 gpu budget: 0.42 = 19200 of 46068 MiB
+  (vram_mb 12000 x 1.6), 31047 MiB free
+  [measured 2026-12-12 on srv: needs 15955 MiB (weights 8797 + overhead 4854 + KV 2304); vram_mb buys 19200]
+```
+
+and when the number cannot work, by how much (`… but vram_mb 8797 x 1.6 buys only
+14075 — 1880 MiB short`). The 2048 MiB stays with the card. Every launch logs the
 number and the arithmetic behind it:
 
 ```
 vLLM qwen3vl-german-xix-v1 gpu budget: 0.42 = 19200 of 45516 MiB
-  (12000 MiB weights x 1.6 for KV cache), 31047 MiB free
+  (vram_mb 12000 x 1.6), 31047 MiB free
 ```
 
 If the card cannot hold the model even at 1.15×, the request fails **before** the
