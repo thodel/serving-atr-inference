@@ -44,6 +44,10 @@ TITLE = "Discovery: Katalog der Modellkandidaten aktualisieren"
 #: Started on BRANCH after each push; needs `workflow_dispatch:` in its `on:`
 #: and `actions: write` for the token (discover-models.yml).
 TESTS_WORKFLOW = "test.yml"
+#: Opens the PR text when the report could not be summarised. The run then ends
+#: red, after the PR: from 16.11. to 07.12.2026 every one of four runs fell back
+#: to the plain notice and stayed green, and nobody learnt of it (#112).
+NO_DIGEST = "**Der Wochenbericht konnte nicht zusammengefasst werden**"
 
 
 def run(*argv: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -144,8 +148,10 @@ def digest(report: dict, stamp: str) -> str:
         lines.append("")
     if changed:
         lines += ["### Seit einem Urteil geändert", ""]
-        lines += [f"- {_link(c.get('entry') or {})} ({(c.get('entry') or {}).get('verdict')}): "
-                  f"{c.get('why')}" for c in changed[:5]]
+        lines += [f"- {_link(c['candidate'])} ({c['candidate'].get('verdict')}): {c.get('why')}"
+                  for c in changed[:SHOWN]]
+        if len(changed) > SHOWN:
+            lines.append(f"- … und {len(changed) - SHOWN} weitere")
         lines.append("")
     unusable = [e for e in unseen if not e.get("backend")
                 and f"{e.get('source')}:{e.get('id')}" not in auto]
@@ -174,14 +180,17 @@ def digest(report: dict, stamp: str) -> str:
 
 def body(stamp: str, report_path: str = REPORT) -> str:
     """The PR text: the digest, or the plain notice when there is no report."""
+    failed = ""
     path = Path(report_path)
     if path.exists():
         try:
             return digest(json.loads(path.read_text(encoding="utf-8")), stamp)
         except (ValueError, KeyError, TypeError) as e:
-            print(f"{report_path} could not be summarised ({e}); plain notice instead",
-                  file=sys.stderr)
-    return (f"Weekly model discovery, {stamp}: `{CATALOGUE}` as this run left it.\n\n"
+            print(f"::error::{report_path} could not be summarised "
+                  f"({type(e).__name__}: {e}); plain notice instead", file=sys.stderr)
+            failed = (f"{NO_DIGEST} ({type(e).__name__}: {e}). Was neu ist, steht im Diff "
+                      "und unter `GET /discoveries`.\n\n")
+    return (f"{failed}Weekly model discovery, {stamp}: `{CATALOGUE}` as this run left it.\n\n"
             "Review before merging: a verdict in this file is recorded by hand "
             "(`scripts/discover_models.py --decide …`), and the run only adds "
             "candidates and moves `last_seen`.\n\n"
@@ -198,6 +207,8 @@ def main() -> int:
               file=sys.stderr)
         return 1
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    text = body(stamp)
+    unread = 1 if text.startswith(NO_DIGEST) else 0
     run("git", "config", "user.name", "github-actions[bot]")
     run("git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
     run("git", "checkout", "-B", BRANCH)
@@ -209,18 +220,18 @@ def main() -> int:
     if open_prs:
         # The push updates the diff; the text is this week's digest only if it
         # is rewritten as well — otherwise the open PR says last week's news.
-        edited = run("gh", "pr", "edit", open_prs[0], "--body", body(stamp), check=False)
+        edited = run("gh", "pr", "edit", open_prs[0], "--body", text, check=False)
         if edited.returncode:
             print(edited.stderr, file=sys.stderr)
         print(f"PR #{open_prs[0]} already open for {BRANCH}: updated by the push")
-        return dispatch_tests()
+        return dispatch_tests() or unread
     made = run("gh", "pr", "create", "--head", BRANCH, "--base", "main",
-               "--title", TITLE, "--body", body(stamp), check=False)
+               "--title", TITLE, "--body", text, check=False)
     if made.returncode:
         print(made.stderr, file=sys.stderr)
         return made.returncode
     print(made.stdout.strip())
-    return dispatch_tests()
+    return dispatch_tests() or unread
 
 
 if __name__ == "__main__":

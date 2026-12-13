@@ -374,3 +374,48 @@ def test_an_open_pr_gets_this_weeks_digest(repo):
     edit = next(c for c in _gh_calls(repo) if c.startswith("pr edit"))
     assert "42" in edit and "davon **1 verwendbar**" in edit
 
+
+
+def test_the_digest_reads_the_report_the_run_writes(repo):
+    """The whole way: triage, report_to_json, the file, the PR text.
+
+    The digest looked for a changed candidate under ``entry`` where the report
+    says ``candidate``. The fixture above has ``"changed": []``, so every test was
+    green while all four runs from 16.11. to 07.12.2026 had one that changed,
+    and their PR text was the plain notice (#112).
+    """
+    from atr_serving.discoveries import Entry, Observation, triage
+    from scripts.discover_models import DiscoveryReport, report_to_json
+
+    known = Entry(id="a/moved", source="hf", first_seen="2026-11-01", last_seen="2026-11-01",
+                  verdict="rejected", reason="line-level only", by="t", at="2026-11-02",
+                  last_modified="2026-11-01T00:00:00Z")
+    report = DiscoveryReport()
+    report.triage = triage({known.key: known}, [
+        Observation(id="a/moved", source="hf", last_modified="2026-12-01T00:00:00Z"),
+        Observation(id="b/new", source="hf")], today="2026-12-07")
+    assert len(report.triage.changed) == 1
+    repo.open_prs.write_text("42\n")
+    (repo.work / "discovery_report.json").write_text(json.dumps(report_to_json(report)))
+    (repo.work / "config" / "discovered.yaml").write_text("version: 1\ncandidates: []\n# x\n")
+
+    done = _propose(repo)
+
+    assert done.returncode == 0, done.stderr
+    edit = next(c for c in _gh_calls(repo) if c.startswith("pr edit"))
+    assert "1 neu seit dem letzten Lauf" in edit and "1 seit einem Urteil geändert" in edit
+    assert "[a/moved](https://huggingface.co/a/moved) (rejected): " in edit
+
+
+def test_a_report_that_cannot_be_summarised_is_said_and_ends_the_run_red(repo):
+    repo.open_prs.write_text("42\n")
+    (repo.work / "discovery_report.json").write_text(
+        json.dumps({"catalogue": {"changed": [{"why": "no candidate"}]}}))
+    (repo.work / "config" / "discovered.yaml").write_text("version: 1\ncandidates: []\n# x\n")
+
+    done = _propose(repo)
+
+    calls = _gh_calls(repo)
+    assert "konnte nicht zusammengefasst werden" in next(c for c in calls if c.startswith("pr edit"))
+    assert any(c.startswith("workflow run") for c in calls), "the PR still gets its tests"
+    assert done.returncode == 1 and "::error::" in done.stderr
