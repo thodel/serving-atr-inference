@@ -7,7 +7,7 @@
 #   bash scripts/measure_model.sh <model-id> [--pages <model|job id | archive dir>
 #        | --page-set <eval_sets/<set>/vlm-pages-<side>>]
 #        [--n 15] [--seed 42] [--vllm 0.11|next] [--serve <dir|hf repo>]
-#        [--report <file.json>] [--keep] [--not-held-out]
+#        [--report <file.json>] [--keep] [--not-held-out] [--via-share]
 #        [-- <further eval_granularity.py args>]
 #
 # The pieces, each usable alone (docs/MEASURING.md):
@@ -26,6 +26,12 @@
 # set drawn from its own manifests, #179) unless --not-held-out says that is
 # the point; one that cannot be checked is measured with a warning. Either
 # way the answer lands beside the report as <report>.heldout.json.
+#
+# --via-share takes everything the measurement reads from the research share
+# (#182): the adapter from trained-ubelix/ or training_folder/trained/, whatever
+# config/models.yaml says or whether it knows the model at all; the run's page
+# lists from trained-ubelix/_jobs/; a --page-set given as <set>/vlm-pages-<side>
+# from eval_sets/. What is not there is named and nothing is claimed.
 #
 # Before anything is claimed, the measuring side is checked: the training repo,
 # its eval_granularity.py and a python that imports what it needs. A refusal
@@ -50,6 +56,8 @@
 #   ATR_MEASURE_REPORTS      report directory (default ~/atr-eval-reports)
 #   ATR_TRAIN_TRAINED_ROOT, ATR_TRAIN_JOBS_ROOT, ATR_MEASURE_JOB_STORES (:-separated)
 #                            where heldout_check.py finds the model's run (--page-set)
+#   ATR_MEASURE_SHARE        the share's Textrecognition_Training, for --via-share
+#                            (default /mnt/wbkolleg_dh_1/Textrecognition_Training)
 #   and those of scripts/eval_cleanup.sh (ATR_EVAL_ROOT, EVAL_GPU, …).
 set -euo pipefail
 
@@ -62,7 +70,7 @@ die() { printf 'measure_model: %s\n' "$*" >&2; exit "${2:-1}"; }
 say() { printf '\n\033[1;36m» %s\033[0m\n' "$*" >&2; }
 
 MODEL="" PAGES="" PAGE_SET="" N=15 SEED=42 VARIANT=0.11 SERVE="" REPORT="" KEEP=()
-NOT_HELD_OUT=""
+NOT_HELD_OUT="" VIA_SHARE="" ADAPTER=()
 GRAN_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -75,8 +83,9 @@ while [ $# -gt 0 ]; do
         --report) REPORT="${2:?--report needs a value}"; shift 2 ;;
         --keep)   KEEP=(--keep); shift ;;
         --not-held-out) NOT_HELD_OUT=1; shift ;;
+        --via-share) VIA_SHARE=1; shift ;;
         --)       shift; GRAN_ARGS=("$@"); break ;;
-        -h|--help) sed -n '2,53p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,61p' "${BASH_SOURCE[0]}"; exit 0 ;;
         -*)       die "unknown option $1" 2 ;;
         *)        [ -z "$MODEL" ] || die "one model, not two ($MODEL, $1)" 2; MODEL="$1"; shift ;;
     esac
@@ -98,6 +107,29 @@ sys.path.insert(0, sys.argv[1] + "/src")
 import httpx, PIL  # noqa: F401
 from atr_training.textmetrics import score_pairs  # noqa: F401
 PY
+
+# The share instead of copies: both GPU boxes and UBELIX see it, and the two boxes
+# cannot reach each other (#182).
+if [ -n "$VIA_SHARE" ]; then
+    SHARE="${ATR_MEASURE_SHARE:-/mnt/wbkolleg_dh_1/Textrecognition_Training}"
+    [ -d "$SHARE" ] || die "--via-share: no $SHARE — is the research share mounted? (ATR_MEASURE_SHARE)"
+    if [ -z "$SERVE" ]; then
+        for root in "$SHARE/trained-ubelix" "$SHARE/training_folder/trained"; do
+            if [ -f "$root/$MODEL/adapter_config.json" ]; then
+                ADAPTER=(--adapter "$root/$MODEL")
+                export ATR_TRAIN_TRAINED_ROOT="$root"
+                break
+            fi
+        done
+        [ "${#ADAPTER[@]}" -gt 0 ] || die "--via-share: no adapter of $MODEL in $SHARE/trained-ubelix or $SHARE/training_folder/trained — put it there (a Slurm job does so itself), or leave --via-share out to take what config/models.yaml names"
+    fi
+    export ATR_TRAIN_JOBS_ROOT="${ATR_TRAIN_JOBS_ROOT:-$SHARE/training_folder/jobs}"
+    export ATR_MEASURE_JOB_STORES="$SHARE/trained-ubelix/_jobs${ATR_MEASURE_JOB_STORES:+:$ATR_MEASURE_JOB_STORES}"
+    case "$PAGE_SET" in ""|/*) ;; *) [ -d "$PAGE_SET" ] || PAGE_SET="$SHARE/eval_sets/$PAGE_SET" ;; esac
+    # An old checkout is the one stale copy left; say which code measures.
+    rev() { git -C "$1" describe --always --dirty 2>/dev/null || echo unknown; }
+    say "from the share: ${ADAPTER[1]:-no adapter (--serve $SERVE)}; code: serving $(rev "$REPO"), training $(rev "$TREPO")"
+fi
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 REPORT="${REPORT:-${ATR_MEASURE_REPORTS:-$HOME/atr-eval-reports}/$stamp-$MODEL.json}"
@@ -171,7 +203,7 @@ if [ -z "$SERVE" ]; then
     SERVE="$ATR_VLLM_MERGED_DIR/$MODEL"
     say "merging $MODEL into $ATR_VLLM_MERGED_DIR"
     [ -n "${ATR_MERGE_PYTHON:-}" ] || merge_check "$WS/env/venv/bin/python"
-    "${ATR_MERGE_PYTHON:-$WS/env/venv/bin/python}" "$MERGE" --only "$MODEL"
+    "${ATR_MERGE_PYTHON:-$WS/env/venv/bin/python}" "$MERGE" --only "$MODEL" ${ADAPTER[@]+"${ADAPTER[@]}"}
     [ -f "$SERVE/config.json" ] \
         || die "no merged model at $SERVE after merge_loras — not a LoRA? pass --serve <hf repo or dir>"
 fi

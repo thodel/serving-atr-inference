@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import json
 import math
 import os
 import socket
@@ -360,6 +361,31 @@ def adapter_of(spec) -> str:
     never be served, which is the loop docs/VLM_TRAINING.md closes.
     """
     return spec.local_path or spec.hf_repo
+
+
+def spec_for_adapter(model_id: str, adapter: Path, registered: list[ModelSpec]) -> ModelSpec:
+    """The model to merge when its adapter is named on the command line (#182).
+
+    A registered model keeps its entry and only takes its adapter from ``adapter``:
+    an entry that names a hub repo can be measured before anything is uploaded.
+    One the registry does not know yet is described by the adapter itself.
+    ``metadata.json``, which the training writes, names the base by its hub id;
+    peft's own ``base_model_name_or_path`` can be a path on the box it trained on.
+    """
+    adapter = adapter.resolve()
+    for spec in registered:
+        if spec.id == model_id:
+            return spec.model_copy(update={"local_path": str(adapter)})
+    for name, key in (("metadata.json", "base_model"),
+                      ("adapter_config.json", "base_model_name_or_path")):
+        try:
+            base = json.loads((adapter / name).read_text(encoding="utf-8")).get(key)
+        except (OSError, ValueError, AttributeError):
+            continue
+        if base:
+            return ModelSpec(id=model_id, engine="vllm", local_path=str(adapter), base_model=base)
+    raise SystemExit(f"{model_id} is not registered and {adapter} does not name its base model "
+                     "(neither metadata.json nor adapter_config.json)")
 
 
 def processor_source(base_model: str, adapter: str, adapter_cfg: dict) -> str:
@@ -861,11 +887,16 @@ def registered_models(settings) -> Registry:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="merge only this model id")
+    ap.add_argument("--adapter", type=Path,
+                    help="with --only: merge the adapter in this directory, whatever the "
+                         "registry names for the model, or whether it knows it")
     ap.add_argument("--list", action="store_true", help="list vLLM LoRA models and exit")
     ap.add_argument("--force", action="store_true", help="re-merge even if the output exists")
     ap.add_argument("--skip-preflight", action="store_true",
                     help="merge even when the preflight says this venv cannot")
     args = ap.parse_args()
+    if args.adapter and not args.only:
+        ap.error("--adapter needs --only: one adapter is one model")
 
     settings = get_settings()
     registry = registered_models(settings)
@@ -878,6 +909,8 @@ def main() -> int:
 
     root = Path(settings.vllm_merged_dir)
     todo = [s for s in lora_specs if not args.only or s.id == args.only]
+    if args.adapter:
+        todo = [spec_for_adapter(args.only, args.adapter, lora_specs)]
     if not todo:
         print(f"no matching vLLM LoRA model (have: {[s.id for s in lora_specs]})", file=sys.stderr)
         return 2
