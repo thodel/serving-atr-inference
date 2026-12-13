@@ -31,8 +31,9 @@ Two more rules:
   in-flight count and stops the unit under one lock, and ``wake`` checks the
   unit under the same lock. Whichever comes second sees the first.
 
-``is_active`` answering None (no systemd, as in CI) means "cannot tell": nothing
-is started or stopped, and the call goes out as it always did.
+A unit systemd cannot speak for (no systemd, or no such unit, as in CI) means
+"cannot tell": nothing is started or stopped, and the call goes out as it always
+did.
 """
 
 from __future__ import annotations
@@ -72,7 +73,7 @@ class EngineWakeError(EngineError):
 class LazyEngines:
     def __init__(self, settings: Settings, registry: Callable[[], Any], manager: Any,
                  activity: EngineActivity, leases: Any = None, *,
-                 is_active: Callable[[str], bool | None] = units.is_active,
+                 is_active: Callable[[str], bool | None] | None = None,
                  start_unit: Callable[[str], units.RestartResult] = units.start_unit,
                  stop_unit: Callable[[str], units.RestartResult] = units.stop_unit,
                  probe: Callable[[str], str] | None = None,
@@ -82,7 +83,7 @@ class LazyEngines:
         self.manager = manager
         self.activity = activity
         self.leases = leases
-        self.is_active = is_active
+        self.is_active = is_active or unit_running
         self.start_unit = start_unit
         self.stop_unit = stop_unit
         self.probe = probe or _probe
@@ -248,6 +249,21 @@ class Waking:
             await self._lazy.wake(self._engine)
             return await attr(*args, **kwargs)
         return woken
+
+
+def unit_running(unit: str) -> bool | None:
+    """``units.is_active``, except that a unit systemd does not know is None.
+
+    ``is-active`` says ``inactive`` for a unit that does not exist as well as for
+    one that is stopped. Only the second is ours to start: on a box (or a CI
+    runner) without ``atr-party.service`` the call must go out as it always did.
+    """
+    state = units.is_active(unit)
+    if state is False:
+        code, out = units.run_systemctl("show", "-p", "LoadState", "--value", unit)
+        if code != 0 or out.strip().splitlines()[-1:] != ["loaded"]:
+            return None
+    return state
 
 
 def _probe(url: str) -> str:

@@ -252,6 +252,28 @@ def test_a_lease_end_leaves_a_lazy_party_down_and_restarts_the_rest():
     assert w.log == [("start", "atr-trocr.service")]
 
 
+@pytest.mark.parametrize("load_state, expected", [
+    ("loaded", False), ("not-found", None), ("", None)])
+def test_a_unit_systemd_does_not_know_is_not_ours_to_start(monkeypatch, load_state, expected):
+    calls = []
+
+    def systemctl(*args):
+        calls.append(args)
+        if args[0] == "is-active":
+            return 3, "inactive"
+        return 0, load_state
+    monkeypatch.setattr(le.units, "run_systemctl", systemctl)
+    assert le.unit_running("atr-party.service") is expected
+
+
+def test_a_running_unit_needs_no_second_question(monkeypatch):
+    calls = []
+    monkeypatch.setattr(le.units, "run_systemctl",
+                        lambda *a: (calls.append(a), (0, "active"))[1])
+    assert le.unit_running("atr-party.service") is True
+    assert calls == [("is-active", "atr-party.service")]
+
+
 # ── through the gateway ─────────────────────────────────────────────────────
 
 class Party:
