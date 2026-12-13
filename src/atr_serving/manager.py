@@ -163,6 +163,11 @@ KV_HEADROOM = 1.6
 #: short that a page does not fit in it, which is worse than a clear refusal.
 MIN_HEADROOM = 1.15
 
+#: What ``nvidia-smi`` counts on an A40 beyond what vLLM does (46068 against
+#: 45517 MiB), and the latter for a measurement that does not name its card.
+CARD_GAP_MB = 551
+A40_VLLM_MB = 45517
+
 #: Left to the card on top of the model's share: the CUDA context of the process
 #: itself, fragmentation, and whatever the small engine services on the same card
 #: grow into while this one is resident. vLLM checks ``free >= util * total``
@@ -218,6 +223,7 @@ def plan_gpu_budget(
     headroom: float = KV_HEADROOM,
     reserve_mb: int = RESERVE_MB,
     fallback: float = 0.70,
+    measured_mb: int = 0,
 ) -> Budget | None:
     """How much of the card this model may take, or ``None`` if it cannot fit.
 
@@ -228,10 +234,16 @@ def plan_gpu_budget(
     function is the arithmetic between them, and it is pure so that the three
     failures that produced it can be regression tests rather than a runbook.
 
-    Returns ``None`` when not even :data:`MIN_HEADROOM` fits, which is a better
-    answer than a launch: vLLM would spend a minute loading 8 GB of weights before
-    reaching the same conclusion, and its message names neither the model nor what
-    is holding the memory.
+    ``measured_mb`` is :func:`measured_minimum_mb`: what a measured launch of this
+    model cannot do without, 0 when nobody measured. It raises both ends and
+    lowers neither (#294). The grant stays ``vram_mb * headroom``, because what it
+    buys beyond the need is KV cache for parallel lines, which no measurement here
+    says is superfluous.
+
+    Returns ``None`` when not even :data:`MIN_HEADROOM` or the measured need fits,
+    which is a better answer than a launch: vLLM would spend a minute loading 8 GB
+    of weights before reaching the same conclusion, and its message names neither
+    the model nor what is holding the memory.
     """
     # None is the registry's "nobody said" (#214); 0 was the same thing before
     # #214 and is kept as a guard for a caller that still passes it.
@@ -239,8 +251,10 @@ def plan_gpu_budget(
         return Budget(fallback, f"no vram_mb in the registry; configured default {fallback}")
 
     ceiling_mb = free_mb - reserve_mb
-    wanted_mb = vram_mb * headroom
-    minimum_mb = vram_mb * MIN_HEADROOM
+    wanted_mb = max(vram_mb * headroom, measured_mb)
+    minimum_mb = max(vram_mb * MIN_HEADROOM, measured_mb)
+    said = (f"vram_mb {vram_mb} x {headroom}" if measured_mb <= vram_mb * headroom
+            else f"the measured need; vram_mb {vram_mb} x {headroom} is less")
 
     if ceiling_mb < minimum_mb:
         return None
@@ -254,17 +268,97 @@ def plan_gpu_budget(
         reason = (
             f"{utilisation} = {int(granted_mb)} of {total_mb} MiB — all that is free "
             f"({free_mb} MiB) less {reserve_mb} MiB reserve; the model wants "
-            f"{int(wanted_mb)} ({vram_mb} x {headroom})"
+            f"{int(wanted_mb)} ({said})"
         )
     else:
         reason = (
             f"{utilisation} = {int(granted_mb)} of {total_mb} MiB "
-            f"(vram_mb {vram_mb} x {headroom}), {free_mb} MiB free"
+            f"({said}), {free_mb} MiB free"
         )
     return Budget(utilisation, reason)
 
 
-def vram_provenance(spec: ModelSpec, headroom: float = KV_HEADROOM) -> str:
+def launch_max_model_len(spec: ModelSpec, settings: Settings) -> int | None:
+    """The ``--max-model-len`` this launch ends up with: the model's own argument
+    comes after the global one on the command line and wins."""
+    length = getattr(settings, "vllm_max_model_len", None)
+    args = spec.vllm_args or []
+    for i, arg in enumerate(args):
+        name, _, value = arg.partition("=")
+        if name != "--max-model-len":
+            continue
+        value = value or (args[i + 1] if i + 1 < len(args) else "")
+        if value.isdigit():
+            length = int(value)
+    return length
+
+
+def measurement_describes(spec: ModelSpec, settings: Settings) -> bool:
+    """Whether ``vram_measured`` was taken in the venv that serves ``spec`` now.
+
+    A measurement may refuse a launch (#294), so it has to be about this launch.
+    One that does not name its venv may be about any, and refuses nothing.
+    """
+    measured = spec.vram_measured
+    if measured is None or measured.vllm_venv is None:
+        return False
+    serves = spec.vllm_venv or Path(settings.vllm_python).parent.parent.name
+    return measured.vllm_venv == serves
+
+
+def measured_minimum_mb(spec: ModelSpec, settings: Settings) -> int:
+    """MiB below which a launch of ``spec`` is known to die, or 0 (#294).
+
+    Refusing at this number is right for a complete measurement and for a floor
+    alike. A floor leaves out the KV cache of one request because no launch ever
+    stated it, so less than the floor is certainly too little; a launch between
+    the floor and the true need still dies, as it did before.
+
+    Replayed over idhefix's journal (12.12.2026): of the 183 launches that came up
+    and have a measurement it refuses none, and it refuses all seven that died
+    stating a KV cache they lacked the room for.
+    """
+    if not measurement_describes(spec, settings):
+        return 0
+    needed = spec.vram_measured.needed_mib(launch_max_model_len(spec, settings))
+    return 0 if needed is None else grant_covering(needed, spec.vram_measured.card_mib)
+
+
+def launch_minimum_mb(spec: ModelSpec, settings: Settings) -> int:
+    """What the card must have for ``spec``, the reserve not included.
+
+    One number for the manager's check before it evicts, the launcher's own and
+    ``POST /headroom``: a lease that frees less than the launch asks for would
+    unload engines for a launch that is then refused.
+    """
+    return math.ceil(max((spec.vram_mb or 0) * MIN_HEADROOM,
+                         measured_minimum_mb(spec, settings)))
+
+
+def _minimum_origin(spec: ModelSpec, settings: Settings) -> str:
+    """Which of the two numbers :func:`launch_minimum_mb` is, for a refusal."""
+    measured = measured_minimum_mb(spec, settings)
+    if measured > (spec.vram_mb or 0) * MIN_HEADROOM:
+        needed = spec.vram_measured.needed_mib(launch_max_model_len(spec, settings))
+        return f"measured need {needed}, rounded up to {measured}"
+    return f"model {spec.vram_mb or 0} x {MIN_HEADROOM}"
+
+
+def grant_covering(need_mb: int, card_mb: int | None) -> int:
+    """The least memory out of which vLLM gets ``need_mb``, in ``nvidia-smi``'s MiB.
+
+    The launcher turns memory into a utilisation floored to a hundredth, and vLLM
+    takes that fraction of a smaller card (:data:`CARD_GAP_MB`): 15955 MiB need
+    0.36 of an A40, so 16585 have to be there. Exact, not the need plus the largest
+    possible loss: that would have refused a launch of 15.10. that ran, by 20 MiB.
+    """
+    card = card_mb or A40_VLLM_MB
+    hundredths = math.ceil(need_mb * 100 / card)
+    return math.ceil(hundredths * (card + CARD_GAP_MB) / 100)
+
+
+def vram_provenance(spec: ModelSpec, headroom: float = KV_HEADROOM,
+                    max_model_len: int | None = None) -> str:
     """Where ``spec.vram_mb`` came from, and whether it is enough (#130).
 
     The sizing line is the one place a human sees this number in anger, and until
@@ -274,20 +368,21 @@ def vram_provenance(spec: ModelSpec, headroom: float = KV_HEADROOM) -> str:
     nothing — so the line carries its own provenance and, where a measurement
     says what a launch needs, whether ``vram_mb x headroom`` buys it.
 
-    Not a refusal: a stale registry entry must not ground the host. The line says
-    it so that the next failure explains itself.
+    Not a refusal itself: :func:`measured_minimum_mb` decides that, and only for a
+    measurement taken in the venv that serves the model now.
     """
     measured = spec.vram_measured
     if measured is None:
         return "vram_mb is an estimate, never measured (#130)"
     where = f"measured {measured.measured_at} on {measured.host}"
-    needed = measured.needed_mib()
+    needed = measured.needed_mib(max_model_len)
     if needed is None:
         if measured.weights_mib is None:
             return where
         return f"{where}: {measured.weights_mib} MiB of weights, overhead unknown"
     parts = (f"weights {measured.weights_mib} + overhead {measured.overhead_mib}"
-             + (f" + KV {measured.kv_needed_mib}" if measured.kv_needed_mib else ""))
+             + (f" + KV {needed - measured.weights_mib - measured.overhead_mib}"
+                if measured.kv_needed_mib else ""))
     floor = "" if measured.needed_is_complete() else " at least"
     if spec.vram_mb is None:
         return (f"{where}: a launch needs{floor} {needed} MiB ({parts}), and the "
@@ -321,16 +416,19 @@ def gpu_budget(spec: ModelSpec, gpu: int, settings: Settings) -> Budget:
         headroom=settings.vllm_vram_headroom,
         reserve_mb=settings.vllm_vram_reserve_mb,
         fallback=fallback,
+        measured_mb=measured_minimum_mb(spec, settings),
     )
+    said = vram_provenance(spec, settings.vllm_vram_headroom,
+                           launch_max_model_len(spec, settings))
     if budget is None:
         raise ManagerError(
-            f"{spec.id} needs at least {int((spec.vram_mb or 0) * MIN_HEADROOM)} MiB on gpu "
+            f"{spec.id} needs at least {launch_minimum_mb(spec, settings)} MiB on gpu "
             f"{gpu}, which has {free_mb} of {total_mb} MiB free "
             f"(reserving {settings.vllm_vram_reserve_mb} MiB; "
-            f"{vram_provenance(spec, settings.vllm_vram_headroom)}). Free the card — "
+            f"{said}). Free the card — "
             "`GET /gpu` names what is holding it — or evict a resident model."
         )
-    return Budget(budget.utilisation, f"{budget.reason} [{vram_provenance(spec, settings.vllm_vram_headroom)}]")
+    return Budget(budget.utilisation, f"{budget.reason} [{said}]")
 
 
 @dataclass(frozen=True)
@@ -724,7 +822,7 @@ class ModelManager:
         The card is shared with the engines (15.8 GB on idhefix GPU 1, 16.09.)
         and whatever else lands on it; launching into a full card is what
         produced the incidents this manager exists for. The bar is the one the
-        launcher's own sizing applies (:data:`MIN_HEADROOM` plus the reserve), so
+        launcher's own sizing applies (:func:`launch_minimum_mb` plus the reserve), so
         a card too full for the model is refused here with a 503 rather than by
         :func:`gpu_budget` with a 502 a moment later.
 
@@ -736,12 +834,12 @@ class ModelManager:
         """
         # No vram_mb (#214) counts as 0 here, as the 0 did before: the card's
         # free memory then has to cover the reserve alone, and the launch decides.
-        return math.ceil((spec.vram_mb or 0) * MIN_HEADROOM) + self.settings.vllm_vram_reserve_mb
+        return launch_minimum_mb(spec, self.settings) + self.settings.vllm_vram_reserve_mb
 
     def _refusal(self, spec: ModelSpec, free_mb: int, need: int, note: str = "") -> GpuBusyError:
         return GpuBusyError(
             f"GPU {self.settings.vllm_gpu} has {free_mb} MB free, {spec.id} needs "
-            f"{need} MB (model {spec.vram_mb or 0} x {MIN_HEADROOM} + "
+            f"{need} MB ({_minimum_origin(spec, self.settings)} + "
             f"{self.settings.vllm_vram_reserve_mb} reserve).{note} Not launching into "
             "a card that cannot hold it; `GET /gpu` names what is holding it."
         )

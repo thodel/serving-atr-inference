@@ -9,8 +9,8 @@ LoRA machinery, preserving both vision and language adaptation.
 
 Output: <vllm_merged_dir>/<model_id>/  (Settings.vllm_merged_dir, default
 ~/atr-cache/vllm-merged). The ModelManager's launcher serves that dir if present.
-The merged weights' size goes into the model's registration as `vram_mb` (#216),
-which is what sizes its vLLM launch; a registration this script cannot write gets
+What a launch of the merged model needs goes into its registration as `vram_mb`
+(#216, #294), which is what sizes it; a registration this script cannot write gets
 the line to add by hand.
 
 What is merged is what the gateway reads (#219): the tracked registry and the
@@ -45,6 +45,7 @@ import socket
 import sys
 import uuid
 import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -670,17 +671,20 @@ def restore_dropped_base_tensors(base_model: str, out_dir: Path,
 # the number exists — and until #216 it printed DONE and dropped it, leaving every
 # merged VLM on the launcher's 0.70 fallback and `/models` answering null for it.
 #
-# What is written is the weights in MiB: the sum of the weight files in the output
-# directory, rounded up — the rule the trainer applies to a kraken or trocr model
-# at registration (`atr_training.registration.weights_mib`). Since #130 (12.12.2026)
-# that is known to be a FLOOR, not the planning number `vram_mb` has to be: a 4B
-# Qwen3-VL on vLLM 0.11 needs weights + 4.7 GiB overhead + KV cache, and its
-# weights x 1.6 come up 1.9 GiB short. A merged Qwen3.5 (overhead 2.1 GiB) fits.
-# After the first launch, `measure_vram.py --from-journal --write` and `--check`
-# say whether the number buys the launch.
+# What is written is a planning number, not the weights (#294). A launch needs the
+# weights, an overhead that does not scale with them and the KV cache of one
+# request (#130): a 4B Qwen3-VL sized by its weights alone gets 13544 MiB on vLLM
+# 0.11 and dies 2.4 GiB short. The weights are read off the disk; the rest comes
+# from the models the registry has measured (`planned_vram_mb`). Where nothing
+# comparable is measured, the weights are written and the line says they are only
+# that; `measure_vram.py --from-journal` settles it after the first launch.
 
 #: The globs that count as weights: the same ones `merged_state` requires.
 WEIGHT_GLOBS: tuple[str, ...] = dict(REQUIRED_ARTIFACTS)["weights"]
+
+#: `manager.MIN_HEADROOM`, restated rather than imported: the manager needs httpx,
+#: which a training venv that only merges need not have. A test keeps them equal.
+MIN_HEADROOM = 1.15
 
 
 def weights_mib(out_dir: Path) -> int | None:
@@ -697,8 +701,45 @@ def weights_mib(out_dir: Path) -> int | None:
     return math.ceil(total / 2**20) if total else None
 
 
-def record_vram_mb(spec: ModelSpec, out_dir: Path, registry_root: Path | None) -> str:
-    """Put the merged weights' size into ``spec``'s registration; return one line.
+def planned_vram_mb(spec: ModelSpec, size: int, models: Iterable[ModelSpec],
+                    default_venv: str) -> tuple[int, str]:
+    """``(vram_mb, how it came about)`` for merged weights of ``size`` MiB.
+
+    Judged by measured models in the venv that will serve ``spec``, because the
+    overhead belongs to the vLLM as much as to the model. One on the same
+    ``base_model`` is the same network: its weights on the card, overhead and KV
+    need are this model's too (the disk says 8465 MiB where the card holds 8797).
+    Failing that, the largest overhead measured in the venv is added to the
+    weights. Failing that, the weights alone.
+
+    The number is large enough that :data:`MIN_HEADROOM` times it, the least the
+    launcher goes ahead with, covers the need.
+    """
+    venv = spec.vllm_venv or default_venv
+    known = [(m.base_model, m.vram_measured) for m in models
+             if m.id != spec.id and m.vram_measured is not None
+             and m.vram_measured.vllm_venv == venv and m.vram_measured.needed_mib()]
+    same = [v for base, v in known if base and base == spec.base_model]
+    if same:
+        held = max(max(size, v.weights_mib) + v.overhead_mib for v in same)
+        kv = max(v.kv_needed_mib or 0 for v in same)
+        why = f"as measured on {spec.base_model} in .venvs/{venv}"
+    elif known:
+        held = size + max(v.overhead_mib for _, v in known)
+        kv = 0
+        why = (f"weights {size} + the largest overhead measured in .venvs/{venv}; "
+               f"{spec.base_model} itself is not measured there")
+    else:
+        return size, (f"the weights alone: nothing is measured in .venvs/{venv}, and a "
+                      "launch needs more than its weights")
+    return max(held, math.ceil((held + kv) / MIN_HEADROOM)), why
+
+
+def record_vram_mb(spec: ModelSpec, out_dir: Path, registry_root: Path | None,
+                   models: Iterable[ModelSpec] = (), default_venv: str = "vllm") -> str:
+    """Put the number that sizes a launch into ``spec``'s registration; return one line.
+
+    The number is :func:`planned_vram_mb`'s, from ``models``, the registry.
 
     Writes only to a registration on the share (``<registry_root>/trained/<id>.yaml``):
     that is where the trainer registered the adapter, the file a person edits by
@@ -716,11 +757,12 @@ def record_vram_mb(spec: ModelSpec, out_dir: Path, registry_root: Path | None) -
     size = weights_mib(out_dir)
     if size is None:
         return f"weights: nothing to size in {out_dir} — vram_mb left as it is"
-    line = f"vram_mb: {size}"
     if spec.vram_measured is not None:
         return (f"weights: {size} MiB; registered vram_mb {spec.vram_mb} is measured "
                 "(vram_measured) and stays — scripts/measure_vram.py owns it")
-    if spec.vram_mb is not None and spec.vram_mb >= size:
+    planned, why = planned_vram_mb(spec, size, models, default_venv)
+    line = f"vram_mb: {planned}"
+    if spec.vram_mb is not None and spec.vram_mb >= planned:
         return f"weights: {size} MiB; registered vram_mb {spec.vram_mb} stays"
 
     target = None
@@ -731,16 +773,17 @@ def record_vram_mb(spec: ModelSpec, out_dir: Path, registry_root: Path | None) -
     if target is None:
         where = ("config/models.yaml" if spec.hf_repo or spec.zenodo_id
                  else "its registration")
-        return f"weights: {size} MiB — not on the share; add `{line}` to {where} by hand"
+        return (f"weights: {size} MiB — not on the share; add `{line}` to {where} by hand "
+                f"({why})")
 
     try:
-        _set_registered_vram_mb(target, size)
+        _set_registered_vram_mb(target, planned)
     except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         return (f"weights: {size} MiB — could not write {target} ({type(exc).__name__}: "
                 f"{exc}); add `{line}` by hand with the trainer's writer "
                 "(docs/INFRASTRUCTURE.md, \"When the gate did not promote a model\")")
     was = "" if spec.vram_mb is None else f" (was {spec.vram_mb})"
-    return f"weights: {size} MiB -> {line} written to {target}{was}"
+    return f"weights: {size} MiB -> {line} written to {target}{was} ({why})"
 
 
 def _set_registered_vram_mb(target: Path, size: int) -> None:
@@ -825,7 +868,8 @@ def main() -> int:
     args = ap.parse_args()
 
     settings = get_settings()
-    lora_specs = [s for s in registered_models(settings).by_engine("vllm") if s.base_model]
+    registry = registered_models(settings)
+    lora_specs = [s for s in registry.by_engine("vllm") if s.base_model]
 
     if args.list:
         for s in lora_specs:
@@ -838,6 +882,10 @@ def main() -> int:
         print(f"no matching vLLM LoRA model (have: {[s.id for s in lora_specs]})", file=sys.stderr)
         return 2
 
+    def recorded(spec: ModelSpec, out: Path) -> str:
+        return record_vram_mb(spec, out, settings.registry_root, registry.all(),
+                              settings.vllm_python.parent.parent.name)
+
     failed = []
     for spec in todo:
         out = root / spec.id
@@ -846,7 +894,7 @@ def main() -> int:
             print(f"[{spec.id}] already merged at {out} (use --force to redo)")
             # A model merged before #216 never had its size recorded; the skip is
             # the only time this script sees it again.
-            print(f"[{spec.id}] {record_vram_mb(spec, out, settings.registry_root)}")
+            print(f"[{spec.id}] {recorded(spec, out)}")
             continue
         if exists and missing:
             # Re-merge rather than skip: a half-written directory is the one case
@@ -879,7 +927,7 @@ def main() -> int:
             print(f"[{spec.id}] FAILED: {exc!r}", file=sys.stderr)
             failed.append(spec.id)
             continue
-        print(f"[{spec.id}] {record_vram_mb(spec, out, settings.registry_root)}")
+        print(f"[{spec.id}] {recorded(spec, out)}")
 
     if failed:
         print(f"\n{len(failed)} failed: {', '.join(failed)}", file=sys.stderr)

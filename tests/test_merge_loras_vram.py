@@ -17,11 +17,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from atr_serving.config import Settings
-from atr_serving.registry import ModelSpec, Registry
+from atr_serving import manager
+from atr_serving.config import REPO_ROOT, Settings
+from atr_serving.registry import ModelSpec, Registry, VramMeasurement, load_registry
 from atr_serving.shared_registry import read_trained
 from scripts import merge_loras
-from scripts.merge_loras import record_vram_mb, weights_mib
+from scripts.merge_loras import planned_vram_mb, record_vram_mb, weights_mib
 
 MIB = 2**20
 MODEL = "qwen3vl-test-v1"
@@ -211,6 +212,73 @@ def test_a_registration_named_for_another_id_is_not_rewritten(tmp_path: Path, sh
 
     assert "could not write" in line and "must be named" in line
     assert target.read_bytes() == before
+
+
+# ── what is written is what a launch needs, not the weights (#294) ───────────
+
+def _measured(model_id: str, base: str | None, venv: str, **numbers) -> ModelSpec:
+    return ModelSpec(id=model_id, engine="vllm", hf_repo="x/" + model_id, base_model=base,
+                     vram_measured=VramMeasurement(host="srv", measured_at="2026-12-12",
+                                                   vllm_venv=venv, **numbers))
+
+
+QWEN3VL = _measured("known", "Qwen/Qwen3-VL-4B-Instruct", "vllm", weights_mib=8797,
+                    overhead_mib=4854, kv_needed_mib=2304, max_model_len=16384)
+QWEN35 = _measured("next", "Qwen/Qwen3.5-4B", "vllm-next", weights_mib=8817, overhead_mib=2155)
+
+
+def _new(base: str, venv: str | None = None, **kw) -> ModelSpec:
+    return ModelSpec(id="new", engine="vllm", hf_repo="x/new", base_model=base,
+                     vllm_venv=venv, **kw)
+
+
+def test_the_least_the_launcher_grants_covers_the_need_of_the_same_base():
+    """The case of the issue: 8465 MiB on disk, and 8465 x 1.6 = 13544 is 2.4 GiB
+    short of the 15955 a launch needs. Even 1.15x has to reach it now."""
+    vram_mb, why = planned_vram_mb(_new("Qwen/Qwen3-VL-4B-Instruct"), 8465,
+                                   [QWEN35, QWEN3VL], "vllm")
+    assert vram_mb * manager.MIN_HEADROOM >= 8797 + 4854 + 2304
+    assert vram_mb == 13874 and "Qwen/Qwen3-VL-4B-Instruct" in why
+
+
+def test_another_base_in_the_venv_lends_its_overhead_only():
+    vram_mb, why = planned_vram_mb(_new("Qwen/Qwen3.5-9B", "vllm-next"), 18000,
+                                   [QWEN35, QWEN3VL], "vllm")
+    assert vram_mb == 18000 + 2155 and "not measured there" in why
+
+
+def test_a_measurement_from_another_venv_says_nothing_here():
+    """The 4B Qwen3.5 took 4.7 GiB on one vLLM and 2.1 on another."""
+    vram_mb, why = planned_vram_mb(_new("Qwen/Qwen3.5-4B"), 8465, [QWEN35], "vllm")
+    assert vram_mb == 8465 and "weights alone" in why
+
+
+def test_a_model_is_not_its_own_evidence():
+    known = QWEN3VL.model_copy(update={"id": "new"})
+    assert planned_vram_mb(_new("Qwen/Qwen3-VL-4B-Instruct"), 8465, [known], "vllm")[0] == 8465
+
+
+def test_the_planned_number_lands_on_the_share_and_says_why(tmp_path: Path, share: Path):
+    out = _merged(tmp_path / "m", 8 * MIB)
+    models = [_measured("known", REGISTRATION["base_model"], "vllm", weights_mib=10,
+                        overhead_mib=5, kv_needed_mib=4)]
+    line = record_vram_mb(_registered(share), out, share, models)
+
+    assert _registered(share).vram_mb == 17            # ceil(19 / 1.15), not 8 and not 15
+    assert "as measured on Qwen/Qwen3-VL-8B-Instruct" in line
+
+
+def test_the_tracked_registry_can_judge_a_new_qwen3vl_merge():
+    """Against the real file: were `vllm_venv` missing from its measurements, every
+    rule above would quietly fall through to the weights."""
+    models = load_registry(REPO_ROOT / "config" / "models.yaml").all()
+    for base, venv in (("Qwen/Qwen3-VL-4B-Instruct", None), ("Qwen/Qwen3.5-4B", "vllm-next")):
+        _, why = planned_vram_mb(_new(base, venv), 8465, models, "vllm")
+        assert why.startswith("as measured on"), (base, why)
+
+
+def test_the_restated_headroom_is_the_managers():
+    assert merge_loras.MIN_HEADROOM == manager.MIN_HEADROOM
 
 
 # ── through main ─────────────────────────────────────────────────────────────

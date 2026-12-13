@@ -27,6 +27,8 @@ from atr_serving.app import create_app
 from atr_serving.config import Settings
 from atr_serving.engine_activity import EngineActivity
 from atr_serving.gpu import Card, Process
+from atr_serving.manager import grant_covering
+from atr_serving.registry import ModelSpec, VramMeasurement
 
 HEADERS = {"X-API-Key": "test-key"}
 #: Card 1 on 21.09.: party resident, 9742 MiB free.
@@ -43,10 +45,10 @@ class Clock:
         return self.t
 
 
-class Spec:
-    def __init__(self, model_id, vram_mb, gpu_affinity=1, engine="vllm"):
-        self.id, self.vram_mb, self.gpu_affinity, self.engine = model_id, vram_mb, gpu_affinity, engine
-        self.residency = "lazy"
+def Spec(model_id, vram_mb, gpu_affinity=1, engine="vllm", **kw):
+    """The real model: the route hands it to the manager's own arithmetic (#294)."""
+    return ModelSpec(id=model_id, engine=engine, hf_repo="x/" + model_id, vram_mb=vram_mb,
+                     gpu_affinity=gpu_affinity, residency="lazy", **kw)
 
 
 class FakeRegistry:
@@ -163,6 +165,19 @@ def test_the_plan_takes_the_longest_idle_first_and_only_as_many_as_needed():
     assert hr.plan(9_000, 9_742, cands).chosen == ()
     short = hr.plan(60_000, 9_742, cands)
     assert short.chosen == () and short.shortfall_mib == 60_000 - 9_742 - 15_830
+
+
+def test_a_measured_need_above_the_registry_is_what_the_lease_frees(env):
+    """12000 x 1.15 is 13800 and the launch dies below 15955: a lease that stopped
+    at the former would unload engines for a launch that is then refused (#294)."""
+    FakeRegistry.MODELS["measured"] = Spec("measured", 12_000, vram_measured=VramMeasurement(
+        weights_mib=8797, overhead_mib=4854, kv_needed_mib=2304, vllm_venv="vllm",
+        host="srv", measured_at="2026-12-12"))
+    try:
+        body = _dry(env, "measured").json()
+    finally:
+        FakeRegistry.MODELS.pop("measured")
+    assert body["needed_mib"] == grant_covering(15_955, None) + 2048 == 16_585 + 2048
 
 
 # ── the lease ────────────────────────────────────────────────────────────────

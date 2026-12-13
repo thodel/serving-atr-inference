@@ -58,7 +58,7 @@ from atr_serving import discoveries
 from atr_serving import units
 from atr_serving.engine_activity import EngineActivity, Tracked
 from atr_serving import headroom as hr
-from atr_serving.manager import MIN_HEADROOM, RESERVE_MB
+from atr_serving.manager import MIN_HEADROOM, RESERVE_MB, measured_minimum_mb
 
 router = APIRouter()
 
@@ -515,7 +515,8 @@ async def take_headroom(body: HeadroomRequest, request: Request) -> HeadroomLeas
             f"{body.model} declares no vram_mb; how much room it needs is unknown, "
             "and freeing the card on a guess is not what a lease is for"))
     card_index = spec.gpu_affinity if spec.gpu_affinity is not None else settings.vllm_gpu
-    need = hr.needed_mib(spec.vram_mb, min_headroom=MIN_HEADROOM, reserve_mb=RESERVE_MB)
+    need = hr.needed_mib(spec.vram_mb, min_headroom=MIN_HEADROOM, reserve_mb=RESERVE_MB,
+                         measured_mb=measured_minimum_mb(spec, settings))
     await run_in_threadpool(book.reap)
     held = book.on_card(card_index)
     if held is not None:
