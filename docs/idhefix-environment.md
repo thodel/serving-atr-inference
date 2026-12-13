@@ -42,7 +42,8 @@ Re-run the probe and update this file if the box changes.
    Each venv brings its own `torch` (cu12x wheel). Don't link against `/usr/local/cuda`.
 3. **GPU placement: default everything to GPU 1.** GPU 0 is shared with a live RAG
    workload — keep our footprint off it. GPU 1 (45 GB) hosts pinned small engines
-   (LightOnOCR + TrOCR + kraken + party ≈ 10–11 GB) plus **one** resident 8 B Qwen3-VL
+   (LightOnOCR + TrOCR + kraken ≈ 10–11 GB; party is lazy since #298 and holds
+   ≈ 14.6 GB while it runs) plus **one** resident 8 B Qwen3-VL
    (≈ 18 GB + KV cache). A second concurrent 8 B only fits by overflowing to GPU 0 — the
    ModelManager must read **live free VRAM via `nvidia-smi`** (not a static budget) and
    use GPU 0 only when it has room. → affects ISSUE #6.

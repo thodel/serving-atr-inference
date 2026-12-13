@@ -544,7 +544,13 @@ models:
       - https://huggingface.co/datasets/dh-unibe/image-text_koenigsfelden-charters-post-1500
       - https://huggingface.co/datasets/dh-unibe/image-text_aaeb-xiv-xvii
 
-  # ── Party HTR — its own always-on service (second opinion only when asked, #265) ──
+  # ── Party HTR — its own service, started on demand (#298) ──
+  # residency: lazy — the gateway starts atr-party with the first call and stops
+  # it after engine_unload_idle_s (300 s) idle. vram_mb is what the unit holds
+  # once loaded: 14568 MiB measured on card 1, 12.12.2026 (the old 2000 was a
+  # guess, and the vLLM headroom was planned against it). Measured quality,
+  # training-atr-models#432: blla pages 19.3 % CER (Kurrent val) and 37.3 %
+  # (Mittelalter test); agentic_historian#945 calls it only when kraken is empty.
   - id: party
     engine: party
     zenodo_id: "10.5281/zenodo.20642057"
@@ -554,8 +560,8 @@ models:
     languages: [mul]
     scripts: [Medieval]
     centuries: [13, 14, 15, 16]
-    vram_mb: 2000
-    residency: pinned
+    vram_mb: 15000
+    residency: lazy
     gpu_affinity: 1
 
   # ── TrOCR (line-level, vision-encoder-decoder seq2seq) ────────────────────

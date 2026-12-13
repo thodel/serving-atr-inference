@@ -20,9 +20,9 @@ from atr_serving.config import (
 )
 from atr_serving.manager import ModelManager
 from atr_serving.power import PowerMeter
-from atr_serving import units
 from atr_serving.engine_activity import EngineActivity
 from atr_serving.headroom import LeaseBook
+from atr_serving.lazy_engines import LazyEngines
 from atr_serving.registry import Registry, load_registry
 from atr_serving.segcache import SegmentationCache
 from atr_serving.shared_registry import RegistryWatch
@@ -115,7 +115,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # The gateway holds the headroom leases, not the client (agentic_historian#473):
     # what it unloaded it loads back itself, also after a restart of its own.
-    leases = LeaseBook(settings.headroom_state_path, start_unit=units.start_unit)
+    # A lazy engine (party, #298) starts with its next call and is not restored
+    # at a lease's end; the sweep stops it after engine_unload_idle_s idle.
+    activity = EngineActivity()
+    app_state: dict = {}
+    lazy = LazyEngines(settings, lambda: app_state["app"].state.registry, manager, activity)
+    leases = LeaseBook(settings.headroom_state_path, start_unit=lazy.restore_unit)
+    lazy.leases = leases
 
     async def reaper() -> None:  # pragma: no cover - lifecycle loop
         while True:
@@ -123,6 +129,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await asyncio.to_thread(leases.reap)
             except Exception as exc:  # noqa: BLE001 — the loop must survive one bad tick
                 logger.error("headroom reaper: {}", exc)
+            try:
+                await asyncio.to_thread(lazy.sweep)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("lazy engine sweep: {}", exc)
             await asyncio.sleep(settings.headroom_check_s)
 
     @asynccontextmanager
@@ -146,8 +156,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.registry = registry
     app.state.model_manager = manager
     app.state.power = meter
-    app.state.engine_activity = EngineActivity()
+    app_state["app"] = app
+    app.state.engine_activity = activity
     app.state.headroom = leases
+    app.state.lazy_engines = lazy
     app.state.registry_watch = watch
     # One segmentation per page rather than one per line-level engine (#205).
     # Per process, because that is the scope in which one page's recognitions

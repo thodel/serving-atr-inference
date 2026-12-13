@@ -39,6 +39,10 @@ class EngineStatus(BaseModel):
     #: plans around unreachable engines (#30) skipped party exactly while it was
     #: in use. ``None`` when the probe answered or never connected.
     busy: bool | None = None
+    #: The engine is ``residency: lazy`` (#298): the gateway starts its unit with
+    #: the next call and stops it after idle. ``reachable: false`` on a lazy
+    #: engine is its resting state, not an outage. ``None`` for every other engine.
+    lazy: bool | None = None
 
 
 class HealthResponse(BaseModel):
