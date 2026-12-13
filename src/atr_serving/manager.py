@@ -931,6 +931,20 @@ class ModelManager:
             self._drop(mid)
         return victims
 
+    def make_room_for_engine(self, spec: ModelSpec) -> list[str]:
+        """Make room on the vLLM card for a lazy engine unit about to start (#298).
+
+        The same plan a vLLM launch makes (:meth:`_make_room_for`): least
+        recently used lazy vLLM models go, or :class:`GpuBusyError` and none
+        goes. Under the launch lock, so a vLLM launch and an engine start never
+        plan against the same free memory.
+        """
+        with self._launch_lock:
+            evicted = self._make_room_for(spec)
+            if evicted:
+                self._await_room(spec, evicted)
+            return evicted
+
     def _inspect(self) -> list | None:
         try:
             return gpu_probe.inspect()

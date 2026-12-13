@@ -1,7 +1,7 @@
 # User unit (systemctl --user) — idhefix has no passwordless sudo / Linger=no.
 # Install: scripts/install_user_units.sh  (copies to ~/.config/systemd/user/)
 [Unit]
-Description=ATR Party Engine Service (always-on)
+Description=ATR Party Engine Service (lazy: the gateway starts it on demand, #298)
 After=network-online.target
 Wants=network-online.target
 

@@ -173,6 +173,10 @@ class Settings(BaseSettings):
     #: An engine this gateway has not called for this long may be unloaded by
     #: POST /engines/{name}/unload (#178); a younger last call is refused 409.
     engine_unload_idle_s: float = 300.0
+    #: How long a call to a lazy engine (#298) waits for its unit to answer
+    #: /health after the gateway started it. party loads its model in the
+    #: startup hook, so /health answers once it can read.
+    engine_wake_timeout_s: float = 180.0
     #: Where POST /headroom keeps its leases (agentic_historian#473), so a gateway
     #: restart in the middle of a lease still brings the engines back.
     headroom_state_path: Path = Path("~/.local/state/atr-serving/headroom.json").expanduser()

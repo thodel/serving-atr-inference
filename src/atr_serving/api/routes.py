@@ -57,6 +57,7 @@ from atr_serving.seam import PROMOTION_GATE_HEADER
 from atr_serving import discoveries
 from atr_serving import units
 from atr_serving.engine_activity import EngineActivity, Tracked
+from atr_serving.lazy_engines import EngineWakeError, Waking
 from atr_serving import headroom as hr
 from atr_serving.manager import MIN_HEADROOM, RESERVE_MB, measured_minimum_mb
 
@@ -113,6 +114,11 @@ def _engine_client(request: Request, engine: str):
         client = overrides[engine]
     else:
         client = get_engine_client(engine, _settings(request))
+    # Waking inside Tracked: the call is in flight before the unit is looked at,
+    # so the idle sweep cannot stop a lazy engine under it (#298).
+    lazy = getattr(request.app.state, "lazy_engines", None)
+    if lazy is not None:
+        client = Waking(client, engine, lazy)
     return Tracked(client, engine, _activity(request))
 
 
@@ -222,6 +228,10 @@ async def health(request: Request) -> HealthResponse:
         engine_urls = settings.service_urls()
         probe_tasks = [_probe(n, u) for n, u in engine_urls.items()]
         results = await asyncio.gather(*probe_tasks)
+    lazy = getattr(request.app.state, "lazy_engines", None)
+    if lazy is not None:
+        results = [r.model_copy(update={"lazy": True}) if lazy.is_lazy(r.name) else r
+                   for r in results]
 
     return HealthResponse(
         status="ok",
@@ -973,6 +983,10 @@ def _engine_http_error(exc: EngineError) -> HTTPException:
     5xx, or never answered at all, and it stays a 502 — that is what a 502 is
     for.
     """
+    if isinstance(exc, EngineWakeError):
+        # A lazy engine that could not come up (#298): the card is full or
+        # leased. 503 like a vLLM launch into a full card, not "engine broken".
+        return HTTPException(status_code=503, detail=str(exc))
     status = exc.status_code
     if status is not None and 400 <= status < 500 and status not in _ENGINE_AUTH_STATUSES:
         return HTTPException(status_code=status, detail=str(exc))
