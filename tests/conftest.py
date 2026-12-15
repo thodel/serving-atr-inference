@@ -53,6 +53,16 @@ def _artefact_cache_never_touches_home(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _a_launch_never_asks_the_hub_which_files_a_repo_holds(monkeypatch):
+    """The adapter check before a vLLM launch (#302) lists a repository's
+    files, from the hub when its cache has none. A test's fake repo would be
+    one network call per launch; a test that wants the check passes its own
+    ``files_of`` / ``repo_files``."""
+    from atr_serving import manager
+    monkeypatch.setattr(manager, "repo_files", lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
 def _shared_registry_is_off_unless_a_test_turns_it_on(monkeypatch):
     """Again per test: a test that deletes the variable gets it back, rather
     than handing the ``.env`` value to every test after it. A test that wants

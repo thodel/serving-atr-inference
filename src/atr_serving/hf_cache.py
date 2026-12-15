@@ -108,3 +108,56 @@ def read_revision(repo: str, ref: str, *, loaded: bool, cache: Path | None = Non
         return None
     return HfRevision(sha=sha, ref=ref, loaded=loaded,
                       read_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+
+#: How long the hub may take to list a repository's files before a launch goes
+#: ahead without the answer (#302). A cold start takes minutes; this is seconds.
+HUB_TREE_TIMEOUT_S = 10.0
+
+
+def _hub_token(env: Mapping[str, str]) -> str | None:
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        if env.get(key):
+            return env[key].strip()
+    home = Path(env["HF_HOME"]).expanduser() if env.get("HF_HOME") else (
+        Path(env.get("HOME") or Path.home()) / ".cache" / "huggingface")
+    try:
+        return (home / "token").read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def repo_files(repo: str, ref: str = "main", *, env: Mapping[str, str] | None = None,
+               cache: Path | None = None, get=None) -> set[str] | None:
+    """The top-level file names of ``repo`` at ``ref``: from the hub cache's
+    snapshot when it has one, else from the hub's tree API. None when neither
+    answers — a caller that only wants to warn must not stop on it (#302).
+
+    ``get`` is ``httpx.get``-like, for tests.
+    """
+    env = os.environ if env is None else env
+    if not repo or "/" not in repo or not ref or "/" in ref:
+        return None
+    root = (cache if cache is not None else hub_cache_dir(env)) / ("models--" + repo.replace("/", "--"))
+    try:
+        sha = ref if _SHA.fullmatch(ref) else (root / "refs" / ref).read_text(encoding="utf-8").strip()
+        snap = root / "snapshots" / sha
+        if _SHA.fullmatch(sha) and snap.is_dir():
+            return {p.name for p in snap.iterdir()}
+    except OSError:
+        pass
+    if get is None:
+        import httpx
+        get = httpx.get
+    endpoint = (env.get("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
+    token = _hub_token(env)
+    try:
+        resp = get(f"{endpoint}/api/models/{repo}/tree/{ref}",
+                   headers={"Authorization": f"Bearer {token}"} if token else {},
+                   timeout=HUB_TREE_TIMEOUT_S)
+        if resp.status_code != 200:
+            return None
+        entries = resp.json()
+        return {str(e["path"]) for e in entries if isinstance(e, dict) and "/" not in str(e.get("path", "/"))}
+    except Exception:  # noqa: BLE001 — no answer is "do not know", never a failed launch
+        return None
