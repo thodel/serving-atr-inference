@@ -44,6 +44,18 @@ def _the_card_is_never_read(monkeypatch):
                         lambda *a, **k: pytest.fail("the host's GPUs were inspected"))
 
 
+@pytest.fixture(autouse=True)
+def _the_source_listing_is_never_fetched_unless_a_test_says_so(monkeypatch):
+    """The registry is the real curated one, and ``qwen3vl-8b-hebrew``'s hub
+    repo really is an adapter-only repo, so ``unmerged_adapter_refusal``
+    (#302) reads the hub cache — and the hub's tree API — for it. These tests
+    are about one cold start for four callers, not about adapters, and must
+    not wait on the network: None refuses nothing. The refusal itself is
+    tested in test_302_unmerged_adapter.py, where the listing is given."""
+    monkeypatch.setattr("atr_serving.manager._source_file_names",
+                        lambda spec, env=None: None)
+
+
 class FakeHandle:
     def __init__(self, port: int) -> None:
         self.port = port

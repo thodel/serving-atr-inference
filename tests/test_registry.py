@@ -170,3 +170,33 @@ def test_the_curated_registry_declares_a_positive_vram_mb_for_every_entry():
     reg = load_registry(REPO_ROOT / "config" / "models.yaml")
     undeclared = [spec.id for spec in reg.all() if spec.vram_mb is None]
     assert undeclared == [], undeclared
+
+
+def test_every_curated_dh_unibe_vllm_adapter_names_the_merge_step():
+    """A curated vllm entry with an ``hf_repo`` under ``dh-unibe/`` and a
+    ``base_model`` is an adapter, and its hub repo holds the LoRA adapter, not
+    a model (checked on the hub 15.12.2026: ``adapter_config.json``, no
+    ``config.json``). vLLM cannot load that directory; until the adapter is
+    merged into its base, the gateway refuses the start
+    (``manager.unmerged_adapter_refusal``, #302). The registry entry is the
+    documentation a consumer reads before its first start, so it must name
+    the merge step — #291 did not, and the first start of
+    ``ladder-med-qwen35-9b-v2`` died in vLLM's startup for exactly that
+    (14.12.2026)."""
+    reg = load_registry(REPO_ROOT / "config" / "models.yaml")
+    adapters = [
+        spec for spec in reg.all()
+        if spec.engine == "vllm"
+        and spec.hf_repo is not None
+        and spec.hf_repo.startswith("dh-unibe/")
+        and spec.base_model
+    ]
+    assert "ladder-med-qwen35-9b-v2" in [s.id for s in adapters]
+    silent = [
+        spec.id for spec in adapters
+        if "merge_loras" not in (spec.description or "")
+    ]
+    assert silent == [], (
+        "serves an unmerged LoRA adapter, but its description does not name "
+        "the merge step (scripts/merge_loras.py): " + ", ".join(silent)
+    )
