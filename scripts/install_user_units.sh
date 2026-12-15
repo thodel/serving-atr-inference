@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install the ATR systemd USER units (no root needed) and enable them.
+# Install the ATR systemd USER units (no root needed) and enable them;
+# lazy engines (party, #298) are installed only, the gateway starts them.
 #
 # idhefix has no passwordless sudo and Linger=no, so we run everything as
 # `systemctl --user`. Survival across logout needs linger, which is the ONE
@@ -25,6 +26,14 @@ START=1
 # this card, and its startup cleanup would delete registrations in progress on
 # the shared trained/. A routine re-run of this script used to do exactly that.
 UNITS=(atr-kraken atr-trocr atr-party atr-gateway)
+# Lazy engines (#298): installed, but neither enabled nor started here. The
+# gateway starts them with their next call and stops them after idle; a unit
+# enabled for default.target, or started by this script, would put party's
+# 14.6 GB back on card 1 at every deploy and every boot. On 15.12.2026 a
+# routine run of this script started party next to a resident 9B Qwen; the
+# gateway stopped it 22 s later. Must match the engines with
+# `residency: lazy` in config/models.yaml (tests/test_298_lazy_install.py).
+LAZY=(atr-party)
 RETIRED=(atr-train)
 # Read-only checks that run on a timer, not as services (#213).
 TIMERS=(atr-swap-check)
@@ -57,7 +66,19 @@ if ! loginctl show-user "$USER" 2>/dev/null | grep -q 'Linger=yes'; then
   echo "         Ask an admin to run once:  sudo loginctl enable-linger $USER"
 fi
 
+is_lazy() { local l; for l in "${LAZY[@]}"; do [ "$l" = "$1" ] && return 0; done; return 1; }
+
 for u in "${UNITS[@]}"; do
+  if is_lazy "$u"; then
+    # Enabled by an earlier run of this script: take it out of default.target.
+    # Not stopped: if it runs, a caller may be reading with it, and the
+    # gateway stops it once it is idle.
+    if systemctl --user is-enabled "${u}.service" >/dev/null 2>&1; then
+      systemctl --user disable "${u}.service"
+      echo "disabled ${u}.service — lazy (#298): the gateway starts it on demand"
+    fi
+    continue
+  fi
   systemctl --user enable "${u}.service"
 done
 for t in "${TIMERS[@]}"; do
@@ -65,8 +86,9 @@ for t in "${TIMERS[@]}"; do
 done
 
 if [ "${START}" -eq 1 ]; then
-  # Start engines first, gateway last.
-  for u in atr-kraken atr-trocr atr-party atr-gateway; do
+  # Start engines first, gateway last; lazy engines not at all.
+  for u in "${UNITS[@]}"; do
+    is_lazy "$u" && continue
     systemctl --user start "${u}.service" || echo "  (start failed: ${u} — check the venv exists)"
   done
 fi

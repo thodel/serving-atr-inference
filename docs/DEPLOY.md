@@ -319,7 +319,10 @@ bash scripts/install_user_units.sh
 ```
 
 This installs `atr-kraken`, `atr-trocr`, `atr-party` and `atr-gateway` as user units,
-then enables and starts them, engines first and the gateway last. It prints a warning
+then enables and starts them, engines first and the gateway last. `atr-party` is the
+exception: it is lazy (#298), so the script installs it but neither enables nor starts
+it, and disables it if an earlier run had enabled it. The gateway starts party with its
+next call and stops it after 300 s idle. It prints a warning
 if the retired `atr-train` is still enabled or running here (§8). With `--no-start`, it
 installs and enables the units without starting them.
 
