@@ -1,4 +1,4 @@
-"""Party engine — always-on HTR for zenodo 10.5281/zenodo.20642057.
+"""Party engine — HTR for zenodo 10.5281/zenodo.20642057, started on demand (#298).
 
 Party is a Swin encoder with a small Llama decoder, not a kraken CTC network, and
 that is the whole story of #32. Two things follow from it:
@@ -93,15 +93,51 @@ def _generation_budget(model) -> int:
     return min(REQUESTED_TOKENS, limit)
 
 
+def _weights_under(p: Path) -> list[Path]:
+    """Model files under ``p``, in the order the loader prefers them."""
+    return (sorted(p.rglob("*.mlmodel")) or sorted(p.rglob("*.safetensors"))
+            or [f for f in p.rglob("*") if f.is_file()])
+
+
+def _cached_model_file() -> Path | None:
+    """The weights a previous start fetched into ``CACHE_DIR``, or None.
+
+    ``MODEL_ID`` is a Zenodo *version* DOI, and a published Zenodo version does
+    not change, so weights fetched once are the weights. Asking Zenodo again
+    cost 87 s of every start on 15.12.2026 (the load itself took 8 s), and
+    since party is lazy (#298) every start is a caller waiting. Only weight
+    files count; a cache holding nothing else is fetched as before. To fetch
+    afresh, empty ``models_cache/``.
+    """
+    found = (sorted(CACHE_DIR.rglob("*.mlmodel"))
+             or sorted(CACHE_DIR.rglob("*.safetensors")))
+    return found[0] if found else None
+
+
 def _model_file() -> Path:
     p = Path(htrmopo.get_model(MODEL_ID, path=str(CACHE_DIR)))
     if p.is_dir():
-        cands = (sorted(p.rglob("*.mlmodel")) or sorted(p.rglob("*.safetensors"))
-                 or [f for f in p.rglob("*") if f.is_file()])
+        cands = _weights_under(p)
         if not cands:
             raise RuntimeError(f"no model file found under {p}")
         p = cands[0]
     return p
+
+
+def _load_model():
+    """Load the cached weights; fetch only when there are none or they do not load."""
+    cached = _cached_model_file()
+    if cached is not None:
+        logger.info("Party: loading cached {} on {} (no fetch)", cached, DEVICE)
+        try:
+            return RecognitionTaskModel.load_model(cached)
+        except Exception as exc:  # noqa: BLE001 - a truncated download, say; fetch instead
+            logger.warning("Party: cached {} did not load ({!r}); fetching {} again",
+                           cached, exc, MODEL_ID)
+    logger.info("Party: fetching {} ...", MODEL_ID)
+    f = _model_file()
+    logger.info("Party: loading {} on {}", f, DEVICE)
+    return RecognitionTaskModel.load_model(f)
 
 
 @app.on_event("startup")
@@ -110,10 +146,7 @@ async def _startup():
     try:
         from party.configs import PartyRecognitionInferenceConfig  # noqa: PLC0415
 
-        logger.info("Party: fetching {} ...", MODEL_ID)
-        f = _model_file()
-        logger.info("Party: loading {} on {}", f, DEVICE)
-        _model = RecognitionTaskModel.load_model(f)
+        _model = _load_model()
         _config = PartyRecognitionInferenceConfig(
             accelerator=ACCELERATOR, device=1, precision="32-true",
             num_threads=1, batch_size=1,

@@ -197,3 +197,66 @@ def test_a_model_without_that_path_falls_back_rather_than_failing(party_svc):
     moves, the service must still start — party clamps on its own."""
     assert party_svc._generation_budget(object()) == 512
     assert party_svc._generation_budget(None) == 512
+
+
+# ── a start does not ask Zenodo for weights it has (#298) ───────────────────
+
+def _fetches(module, monkeypatch, loads=None):
+    fetched, loaded = [], []
+    monkeypatch.setattr(module.htrmopo, "get_model",
+                        lambda model_id, path=None: (fetched.append(model_id), path)[1])
+
+    def load(f):
+        loaded.append(f)
+        if loads is not None:
+            return loads(f)
+        return "model"
+    monkeypatch.setattr(module.RecognitionTaskModel, "load_model", load)
+    return fetched, loaded
+
+
+def test_cached_weights_load_without_a_fetch(party_svc, monkeypatch, tmp_path):
+    (tmp_path / "model.safetensors").write_bytes(b"w")
+    monkeypatch.setattr(party_svc, "CACHE_DIR", tmp_path)
+    fetched, loaded = _fetches(party_svc, monkeypatch)
+    assert party_svc._load_model() == "model"
+    assert fetched == []
+    assert loaded == [tmp_path / "model.safetensors"]
+
+
+def test_an_empty_cache_is_fetched(party_svc, monkeypatch, tmp_path):
+    monkeypatch.setattr(party_svc, "CACHE_DIR", tmp_path)
+
+    def get_model(model_id, path=None):
+        (tmp_path / "model.safetensors").write_bytes(b"w")
+        return path
+    fetched, loaded = _fetches(party_svc, monkeypatch)
+    monkeypatch.setattr(party_svc.htrmopo, "get_model",
+                        lambda model_id, path=None: (fetched.append(model_id), get_model(model_id, path))[1])
+    party_svc._load_model()
+    assert fetched == [party_svc.MODEL_ID]
+    assert loaded == [tmp_path / "model.safetensors"]
+
+
+def test_a_cache_without_weights_is_fetched(party_svc, monkeypatch, tmp_path):
+    (tmp_path / "README.md").write_text("not weights")
+    monkeypatch.setattr(party_svc, "CACHE_DIR", tmp_path)
+    fetched, _ = _fetches(party_svc, monkeypatch)
+    party_svc._load_model()
+    assert fetched == [party_svc.MODEL_ID]
+
+
+def test_cached_weights_that_do_not_load_are_fetched_again(party_svc, monkeypatch, tmp_path):
+    (tmp_path / "model.safetensors").write_bytes(b"truncated")
+    monkeypatch.setattr(party_svc, "CACHE_DIR", tmp_path)
+    calls = iter([RuntimeError("unexpected EOF"), "model"])
+
+    def loads(f):
+        r = next(calls)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    fetched, loaded = _fetches(party_svc, monkeypatch, loads)
+    assert party_svc._load_model() == "model"
+    assert fetched == [party_svc.MODEL_ID]
+    assert len(loaded) == 2
