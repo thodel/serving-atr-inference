@@ -26,6 +26,19 @@ def _the_card_is_never_read_unless_a_test_says_so(monkeypatch):
                         lambda *a, **k: pytest.fail("the host's GPUs were inspected"))
 
 
+@pytest.fixture(autouse=True)
+def _the_source_listing_is_never_fetched_unless_a_test_says_so(monkeypatch):
+    """``ensure_resident`` reads the source's file list before a launch
+    (``unmerged_adapter_refusal``, #302) — the hub cache this box already
+    resolved, then the hub's tree API. Unstubbed, that is a network call, and
+    a curated entry whose repo is an adapter (qwen3vl-8b-hebrew's is) would be
+    refused in tests that are about eviction and ports, not about adapters.
+    None refuses nothing; the refusal itself is tested in
+    test_302_unmerged_adapter.py, where the listing is given, not fetched."""
+    monkeypatch.setattr("atr_serving.manager._source_file_names",
+                        lambda spec, env=None: None)
+
+
 class FakeHandle:
     def __init__(self, port: int, pid: int | None = None) -> None:
         self.port = port

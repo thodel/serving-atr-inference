@@ -110,6 +110,11 @@ models:
     engine: vllm
     hf_repo: dh-unibe/qwen3vl-german-xix-v1
     base_model: Qwen/Qwen3-VL-4B-Instruct
+    description: >-
+      Qwen3-VL-4B-Instruct LoRA fine-tune, Kurrent (19th century), line level.
+      The hub repo holds only the LoRA adapter, not a model: the gateway serves
+      the merged copy from ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only qwen3vl-german-xix-v1.
     task: htr
     # Measured 2026-09-23 with scripts/eval_granularity.py on 15 validation pages
     # of its own UBELIX run (20260911T114344Z, 542 lines; the same five-per-source
@@ -177,6 +182,11 @@ models:
     engine: vllm
     hf_repo: dh-unibe/qwen3vl-german-xix-v2
     base_model: Qwen/Qwen3-VL-4B-Instruct
+    description: >-
+      Qwen3-VL-4B-Instruct LoRA fine-tune, Kurrent (19th century), line level.
+      The hub repo holds only the LoRA adapter, not a model: the gateway serves
+      the merged copy from ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only qwen3vl-german-xix-v2.
     task: htr
     level: line          # it reads lines, not pages (#165)
     prompt: Transcribe the handwritten text in this image exactly as written.
@@ -240,6 +250,11 @@ models:
     max_num_seqs: 64     # hybrid model: at vLLM's 256 it does not start (see ModelSpec)
     hf_repo: dh-unibe/qwen3.5-4b-german-xix-v2
     base_model: Qwen/Qwen3.5-4B
+    description: >-
+      Qwen3.5-4B LoRA fine-tune, Kurrent (19th century), line level. The hub
+      repo holds only the LoRA adapter, not a model: the gateway serves the
+      merged copy from ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only qwen3.5-4b-german-xix-v2 (venv vllm-next).
     task: htr
     level: line          # the configuration its 0.0680 was measured in
     prompt: Transcribe the handwritten text in this image exactly as written.
@@ -308,6 +323,11 @@ models:
       - '{"image": 1, "audio": 0}'
     hf_repo: dh-unibe/gemma4-e4b-german-xix-v1   # private, the LoRA adapter
     base_model: google/gemma-4-E4B-it
+    description: >-
+      Gemma 4 E4B LoRA fine-tune, 19th-century German (Kurrent), line level.
+      The hub repo holds only the LoRA adapter, not a model: the gateway serves
+      the merged copy from ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only gemma4-e4b-german-xix-v1 (venv vllm-next).
     task: htr
     level: line          # lines 0.143, pages 1.16 (G6); never `page`
     max_pixels: 322560   # what soft-token step 140 carries, the budget it trained at
@@ -355,6 +375,11 @@ models:
       - '{"image": 1, "audio": 0}'
     hf_repo: dh-unibe/gemma4-12b-german-xix-v1   # private, the LoRA adapter
     base_model: google/gemma-4-12B-it
+    description: >-
+      Gemma 4 12B LoRA fine-tune, 19th-century German (Kurrent), line level.
+      The hub repo holds only the LoRA adapter, not a model: the gateway serves
+      the merged copy from ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only gemma4-12b-german-xix-v1 (venv vllm-next).
     task: htr
     level: line          # lines 0.166, pages 0.99 (G6); never `page`
     max_pixels: 322560   # soft-token step 140, as measured
@@ -388,7 +413,11 @@ models:
       Whole pages of German Kurrent and chancery hands, 16th to 19th century,
       trained and measured at page level. Give it a page, not a line or a small
       crop: a page model given too little does not stop, it goes on in fluent
-      German that is not in the image (#165).
+      German that is not in the image (#165). The hub repo holds only the LoRA
+      adapter, not a model: the gateway serves the merged copy from
+      ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only qwen3.5-4b-german-kurrent-xvi-xix-page-v1
+      (venv vllm-next).
     vllm_venv: vllm-next
     max_num_seqs: 64     # hybrid model: at vLLM's 256 it does not start (see ModelSpec)
     hf_repo: dh-unibe/qwen3.5-4b-german-kurrent-xvi-xix-page-v1
@@ -451,6 +480,11 @@ models:
       as such is servable here since 2026-09-21 through .venvs/vllm-next (#132).
     hf_repo: dh-unibe/qwen3.5-4b-german-xix-v1
     base_model: Qwen/Qwen3.5-4B
+    description: >-
+      Qwen3.5-4B LoRA fine-tune, 19th-century German (Kurrent), page level.
+      The hub repo holds only the LoRA adapter, not a model: the gateway would
+      serve the merged copy from ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only qwen3.5-4b-german-xix-v1 — not merged.
     task: htr
     level: page          # not measured on pages; disabled, and its v2 reads lines (#165)
     prompt: Transcribe the handwritten text in this image exactly as written.
@@ -479,6 +513,11 @@ models:
       as such is servable here since 2026-09-21 through .venvs/vllm-next (#132).
     hf_repo: dh-unibe/qwen3.5-2b-german-xix-v1
     base_model: Qwen/Qwen3.5-2B
+    description: >-
+      Qwen3.5-2B LoRA fine-tune, 19th-century German (Kurrent), page level.
+      The hub repo holds only the LoRA adapter, not a model: the gateway would
+      serve the merged copy from ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only qwen3.5-2b-german-xix-v1 — not merged.
     task: htr
     level: page          # not measured on pages; disabled, and its v2 reads lines (#165)
     prompt: Transcribe the handwritten text in this image exactly as written.
@@ -514,6 +553,11 @@ models:
     engine: vllm
     hf_repo: dh-unibe/qwen3vl-medieval-german-v3
     base_model: Qwen/Qwen3-VL-4B-Instruct
+    description: >-
+      Qwen3-VL-4B-Instruct LoRA fine-tune, medieval German hands (15th-17th
+      century), line level. The hub repo holds only the LoRA adapter, not a
+      model: the gateway serves the merged copy from ~/atr-cache/vllm-merged/,
+      built with scripts/merge_loras.py --only qwen3vl-medieval-german-v3.
     task: htr
     level: line          # CER 0.111 on lines, 1.00 on pages (#165)
     # The budget belongs to the fine-tune, not to the box it happens to run on.
@@ -1014,7 +1058,10 @@ models:
       Lines of medieval German hands (Rats- und Richtebuecher, Bullinger,
       Koenigsfelden, AAEB), a Qwen3.5-9B LoRA trained on line crops with
       german-medieval-v1's documents reserved. CER 0.1333 on its own 200-line
-      draw (retrained 12.12.2026); a line model: give it one line.
+      draw (retrained 12.12.2026); a line model: give it one line. The hub repo
+      holds only the LoRA adapter, not a model: the gateway serves the merged
+      copy from ~/atr-cache/vllm-merged/, built with
+      scripts/merge_loras.py --only ladder-med-qwen35-9b-v2 (venv vllm-next).
     vllm_venv: vllm-next
     max_num_seqs: 64     # hybrid model: at vLLM's 256 it does not start (see ModelSpec)
     hf_repo: dh-unibe/ladder-med-qwen35-9b-v2

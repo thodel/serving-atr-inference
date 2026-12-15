@@ -32,7 +32,7 @@ from loguru import logger
 
 from atr_serving import gpu as gpu_probe
 from atr_serving.config import REPO_ROOT, Settings
-from atr_serving.hf_cache import HfRevision, read_revision, requested_ref
+from atr_serving.hf_cache import HfRevision, hub_cache_dir, read_revision, requested_ref
 from atr_serving.registry import ModelSpec, Registry
 
 
@@ -146,6 +146,111 @@ def served_hf_revision(spec: ModelSpec, settings: Settings, *, loaded: bool,
         return None
     return read_revision(spec.hf_repo, requested_ref(spec.vllm_args),
                          loaded=loaded, env=env)
+
+
+def _hub_cache_names(repo: str, ref: str,
+                     env: dict[str, str] | None = None) -> frozenset[str] | None:
+    """The top-level file names of ``repo`` as this box's hub cache resolves them.
+
+    The layout :mod:`atr_serving.hf_cache` reads the revision from:
+    ``refs/<ref>`` names the commit, ``snapshots/<sha>/`` holds the files.
+    A file list, never weights — and nothing when the repo has never been
+    resolved on this box.
+    """
+    root = hub_cache_dir(env) / ("models--" + repo.replace("/", "--"))
+    try:
+        sha = (root / "refs" / ref).read_text(encoding="utf-8").strip()
+        snapshot = root / "snapshots" / sha
+        if not snapshot.is_dir():
+            return None
+        return frozenset(entry.name for entry in snapshot.iterdir())
+    except OSError:
+        return None
+
+
+def _hub_api_names(repo: str, ref: str) -> frozenset[str] | None:
+    """The top-level file names of ``repo`` from the hub's tree API.
+
+    ``GET /api/models/<repo>/tree/<ref>`` answers with names and sizes: a file
+    list, never weights, and no download when the answer is readable. None
+    when the hub cannot say — a repo that does not exist or is private, a
+    network that is down, an answer that is not a list — and a refusal must
+    not be invented from that.
+    """
+    url = f"https://huggingface.co/api/models/{repo}/tree/{ref}"
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            response = client.get(url)
+        response.raise_for_status()
+        entries = response.json()
+    except Exception:
+        return None
+    if not isinstance(entries, list):
+        return None
+    names = frozenset(entry["path"] for entry in entries
+                      if isinstance(entry, dict) and entry.get("type") == "file"
+                      and entry.get("path"))
+    return names or None
+
+
+def _source_file_names(spec: ModelSpec,
+                       env: dict[str, str] | None = None) -> frozenset[str] | None:
+    """The top-level file names of what a start of ``spec`` would load, when
+    they can be read without loading weights (file list only, #302).
+
+    A hub repo: the hub cache first (what this box already resolved, no
+    network), then the hub's tree API (what the repo holds now). A local path:
+    the directory itself. None when neither can say, and a start that can work
+    must not fail because of it — the caller goes ahead as before.
+    """
+    if spec.hf_repo:
+        ref = requested_ref(spec.vllm_args)
+        names = _hub_cache_names(spec.hf_repo, ref, env)
+        if names is None:
+            names = _hub_api_names(spec.hf_repo, ref)
+        return names
+    path = Path(spec.local_path).expanduser()
+    try:
+        return frozenset(entry.name for entry in path.iterdir())
+    except OSError:
+        return None
+
+
+def unmerged_adapter_refusal(spec: ModelSpec, settings: Settings,
+                             env: dict[str, str] | None = None) -> str | None:
+    """The refusal message when a cold start of ``spec`` would load a LoRA
+    adapter that was never merged, or None when the start may go ahead (#302).
+
+    ``vllm serve`` loads a fine-tune's hub repo, and an unmerged one holds
+    ``adapter_config.json`` and the adapter weights, no ``config.json``: vLLM
+    dies during startup, and the journal says "ensure the presence of a
+    'config.json'" — the missing file, not the missing merge (14.12.2026,
+    ``ladder-med-qwen35-9b-v2``). This message names the merge step and the
+    venv that does it; the 502 the caller gets carries it as-is.
+
+    A merged copy in ``vllm_merged_dir`` is a full model by construction and
+    is not asked for a file list at all. The source is an adapter when its
+    list carries ``adapter_config.json`` and no ``config.json``; a list that
+    cannot be read refuses nothing, and the start goes ahead as before.
+    """
+    if spec.engine != "vllm":
+        return None
+    source = spec.hf_repo or spec.local_path
+    if not source:
+        return None
+    if resolve_model_path(spec, settings) == str(settings.vllm_merged_dir / spec.id):
+        return None                       # the merged copy is a full model
+    names = _source_file_names(spec, env)
+    if names is None:
+        return None                       # unreadable: the start goes ahead
+    if "adapter_config.json" not in names or "config.json" in names:
+        return None                       # a full model: serve as before
+    venv = spec.vllm_venv or "vllm"
+    return (
+        f"{spec.id}: {source} is a LoRA adapter, not a model, and no merged copy "
+        f"is at\n{settings.vllm_merged_dir / spec.id}. Merge it first:\n"
+        f"  .venvs/{venv}/bin/python scripts/merge_loras.py --only {spec.id}"
+    )
 
 
 #: What ``vram_mb`` is multiplied by to size a launch. 1.6x is what the three
@@ -769,6 +874,13 @@ class ModelManager:
     def _launch(self, spec: ModelSpec) -> int:
         """Plan, evict, start, wait for health. Call under ``_launch_lock``."""
         model_id = spec.id
+        refusal = unmerged_adapter_refusal(spec, self.settings)
+        if refusal is not None:
+            # Before anything is evicted: a start that will not run must not
+            # make room, and the refusal — not a traceback minutes later — is
+            # what the journal and the 502 carry (#302).
+            logger.error("vLLM {}: refusing to start: {}", model_id, refusal)
+            raise ManagerError(refusal)
         if model_id in self._resident:
             logger.warning("vLLM {} unhealthy; relaunching", model_id)
             self._drop(model_id)
