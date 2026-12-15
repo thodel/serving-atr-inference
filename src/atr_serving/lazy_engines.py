@@ -61,6 +61,8 @@ __all__ = ["EngineWakeError", "LazyEngines", "Waking"]
 PROBE_TIMEOUT_S = 5.0
 #: Gap between ``/health`` probes while a woken engine loads.
 WAKE_POLL_S = 1.0
+#: A queued stop still not done after this long is reported and tried again.
+STOP_WARN_S = 300.0
 
 
 class EngineWakeError(EngineError):
@@ -75,7 +77,7 @@ class LazyEngines:
                  activity: EngineActivity, leases: Any = None, *,
                  is_active: Callable[[str], bool | None] | None = None,
                  start_unit: Callable[[str], units.RestartResult] = units.start_unit,
-                 stop_unit: Callable[[str], units.RestartResult] = units.stop_unit,
+                 stop_unit: Callable[[str], units.RestartResult] | None = None,
                  probe: Callable[[str], str] | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.settings = settings
@@ -85,7 +87,10 @@ class LazyEngines:
         self.leases = leases
         self.is_active = is_active or unit_running
         self.start_unit = start_unit
-        self.stop_unit = stop_unit
+        # Queued, not waited for: see units.stop_unit and _confirm_stops.
+        self.stop_unit = stop_unit or functools.partial(units.stop_unit, block=False)
+        #: engine -> (unit, when the stop was queued); confirmed by a later sweep.
+        self._stopping: dict[str, tuple[str, float]] = {}
         self.probe = probe or _probe
         self.clock = clock
         #: Held across "is it running" in wake and across "in flight? stop" in the
@@ -146,6 +151,9 @@ class LazyEngines:
                 raise EngineWakeError(
                     f"{engine} is lazy and was down; starting {unit} failed: "
                     f"{result.detail or 'no detail'}")
+            # A stop the sweep queued is overtaken by this start; systemd runs the
+            # start once the stop is through.
+            self._stopping.pop(engine, None)
             await self._await_health(engine, engines[engine], unit)
             logger.info("lazy engine woken: {} ({}) in {:.0f}s{}", engine, unit,
                         self.clock() - began,
@@ -186,8 +194,9 @@ class LazyEngines:
         """Stop each lazy engine idle for ``engine_unload_idle_s``. Returns the stopped units."""
         stopped = []
         engines = self.settings.engine_urls()
+        self._confirm_stops()
         for engine, url in sorted(engines.items()):
-            if not self.is_lazy(engine):
+            if not self.is_lazy(engine) or engine in self._stopping:
                 continue
             unit = units.unit_of(engine, engines)
             if unit is None or not self._idle(engine):
@@ -204,13 +213,38 @@ class LazyEngines:
                     continue
                 result = self.stop_unit(unit)
             if result.ok:
-                logger.info("lazy engine unloaded: {} ({}) after {:.0f}s idle", engine, unit,
+                logger.info("lazy engine stopping: {} ({}) after {:.0f}s idle", engine, unit,
                             self.activity.idle_s(engine))
+                self._stopping[engine] = (unit, self.clock())
                 stopped.append(unit)
             else:
                 logger.warning("lazy engine {}: stopping {} failed: {}", engine, unit,
                                result.detail or "no detail")
         return stopped
+
+    def _confirm_stops(self) -> None:
+        """Say when a queued stop has taken effect, or that it has not yet.
+
+        A unit in its startup hook stops only once that hook is done (party: 78 s
+        on 15.12.2026), so the stop is queued with ``--no-block`` and its outcome
+        read here, on the next ticks.
+        """
+        for engine, (unit, since) in list(self._stopping.items()):
+            state = self.is_active(unit)
+            waited = self.clock() - since
+            if state is False:
+                logger.info("lazy engine unloaded: {} ({}), {:.0f}s after the stop", engine,
+                            unit, waited)
+            elif state is None:
+                logger.warning("lazy engine {}: whether {} stopped cannot be read", engine, unit)
+            elif waited > STOP_WARN_S:
+                logger.warning("lazy engine {}: {} still running {:.0f}s after the stop was "
+                               "queued; `journalctl --user -u {}`", engine, unit, waited, unit)
+                del self._stopping[engine]         # the next sweep tries again
+                continue
+            else:
+                continue                            # still stopping, ask again next tick
+            del self._stopping[engine]
 
     def _idle(self, engine: str) -> bool:
         return (self.activity.in_flight(engine) == 0
