@@ -136,10 +136,18 @@ def restart_unit(unit: str) -> RestartResult:
     return RestartResult(ok=False, detail=detail, calls=tuple(calls))
 
 
-def stop_unit(unit: str) -> RestartResult:
-    """``systemctl --user stop <unit>`` (#178). ``ok`` is the exit status only."""
-    code, out = run_systemctl("stop", unit)
-    return RestartResult(ok=code == 0, detail=out if code else "", calls=(("stop", unit),))
+def stop_unit(unit: str, *, block: bool = True) -> RestartResult:
+    """``systemctl --user stop <unit>`` (#178). ``ok`` is the exit status only.
+
+    ``block=False`` adds ``--no-block``: the stop job is queued and the call
+    returns at once (#298). A unit that is still in its startup hook — party
+    loading its model — finishes that before it stops; on 15.12.2026 that took
+    78 s, and a blocking stop gave up after :data:`TIMEOUT_S` and reported a
+    stop that went on to succeed as failed.
+    """
+    args = ("stop", unit) if block else ("stop", "--no-block", unit)
+    code, out = run_systemctl(*args)
+    return RestartResult(ok=code == 0, detail=out if code else "", calls=(args,))
 
 
 def start_unit(unit: str) -> RestartResult:

@@ -242,6 +242,61 @@ def test_a_stopped_party_is_not_stopped_again():
     assert w.lazy.sweep() == [] and w.actions() == []
 
 
+# ── a stop that waits for nobody (15.12.2026) ───────────────────────────────
+
+def test_the_sweep_queues_the_stop_with_no_block(monkeypatch):
+    calls = []
+    monkeypatch.setattr(le.units, "run_systemctl", lambda *a: (calls.append(a), (0, ""))[1])
+    lazy = le.LazyEngines(Settings(api_key="k"), lambda: None, None, EngineActivity())
+    assert lazy.stop_unit("atr-party.service").ok
+    assert calls == [("stop", "--no-block", "atr-party.service")]
+
+
+def test_the_unload_route_still_waits_for_its_stop(monkeypatch):
+    calls = []
+    monkeypatch.setattr(le.units, "run_systemctl", lambda *a: (calls.append(a), (0, ""))[1])
+    le.units.stop_unit("atr-party.service")
+    assert calls == [("stop", "atr-party.service")]
+
+
+def test_a_slow_stop_is_confirmed_on_a_later_tick_and_not_sent_twice():
+    w = World(active=True)
+    w.stop = lambda unit: (w.log.append(("stop", unit)), RestartResult(ok=True))[1]
+    w.lazy.stop_unit = w.stop
+    idle(w, 301)
+    assert w.lazy.sweep() == ["atr-party.service"]
+    assert "party" in w.lazy._stopping            # party is still in its startup hook
+    idle(w, 30)
+    w.lazy.sweep()
+    assert w.actions() == ["stop"], "a queued stop is not sent again"
+    w.active = False                               # 78 s later it is through
+    idle(w, 48)
+    w.lazy.sweep()
+    assert w.lazy._stopping == {}
+
+
+def test_a_stop_that_never_lands_is_reported_and_tried_again():
+    w = World(active=True)
+    w.stop = lambda unit: (w.log.append(("stop", unit)), RestartResult(ok=True))[1]
+    w.lazy.stop_unit = w.stop
+    idle(w, 301)
+    w.lazy.sweep()
+    idle(w, le.STOP_WARN_S + 1)
+    w.lazy.sweep()                                 # reported, dropped
+    w.lazy.sweep()                                 # and queued again
+    assert w.actions() == ["stop", "stop"]
+
+
+def test_a_wake_overtakes_a_queued_stop():
+    w = World(active=True)
+    idle(w, 301)
+    w.lazy.sweep()
+    assert "party" in w.lazy._stopping and w.active is False
+    wake(w)
+    assert w.actions() == ["stop", "start"]
+    assert w.lazy._stopping == {}
+
+
 # ── headroom leases ─────────────────────────────────────────────────────────
 
 def test_a_lease_end_leaves_a_lazy_party_down_and_restarts_the_rest():
