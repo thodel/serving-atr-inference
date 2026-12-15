@@ -75,4 +75,6 @@ def test_a_trainer_still_enabled_here_is_named_not_silently_kept(tmp_path):
     assert "atr-train.service is retired" in result.stdout
     assert "disable --now atr-train.service" in result.stdout
     # Named, not acted on: disabling a unit on a live box is the operator's call.
-    assert "disable" not in log
+    # (The installer does disable a lazy engine it finds enabled, #298; that is
+    # the registry's decision, not this one.)
+    assert "disable atr-train" not in log
