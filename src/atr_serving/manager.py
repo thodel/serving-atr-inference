@@ -23,6 +23,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -32,7 +33,7 @@ from loguru import logger
 
 from atr_serving import gpu as gpu_probe
 from atr_serving.config import REPO_ROOT, Settings
-from atr_serving.hf_cache import HfRevision, read_revision, requested_ref
+from atr_serving.hf_cache import HfRevision, read_revision, repo_files, requested_ref
 from atr_serving.registry import ModelSpec, Registry
 
 
@@ -129,6 +130,38 @@ def resolve_model_path(spec: ModelSpec, settings: Settings) -> str:
     if merged.is_dir() and any(merged.glob("config.json")):
         return str(merged)
     return spec.hf_repo or spec.id
+
+
+def unmerged_adapter(spec: ModelSpec, settings: Settings, *, files_of=None) -> str | None:
+    """Why ``spec`` cannot start: what vLLM would be handed is a LoRA adapter.
+
+    On 14.12.2026 ``ladder-med-qwen35-9b-v2`` was launched as ``vllm serve
+    dh-unibe/ladder-med-qwen35-9b-v2`` — a repository that holds an adapter and
+    no ``config.json`` — and every request got "vLLM process exited (code 1)
+    during startup; see the gateway journal", whose traceback did not name the
+    missing ``merge_loras.py`` either (#302). An adapter is
+    ``adapter_config.json`` without ``config.json``. A merged copy in
+    ``vllm_merged_dir`` is what the launcher serves then, so with one there is
+    nothing to say. Unreadable file lists are no answer: None, and the launch
+    goes ahead as it did before.
+    """
+    if spec.engine != "vllm":
+        return None
+    path = resolve_model_path(spec, settings)
+    local = Path(path)
+    if local.is_absolute():
+        try:
+            files = {p.name for p in local.iterdir()} if local.is_dir() else None
+        except OSError:
+            files = None
+    else:
+        files = (files_of or repo_files)(path, requested_ref(spec.vllm_args))
+    if not files or "adapter_config.json" not in files or "config.json" in files:
+        return None
+    venv = spec.vllm_venv or "vllm"
+    return (f"{spec.id}: {path} is a LoRA adapter, not a model, and no merged copy is at "
+            f"{settings.vllm_merged_dir / spec.id}. Merge it first: "
+            f".venvs/{venv}/bin/python scripts/merge_loras.py --only {spec.id}")
 
 
 def served_hf_revision(spec: ModelSpec, settings: Settings, *, loaded: bool,
@@ -643,11 +676,15 @@ class ModelManager:
         settings: Settings,
         launcher: Launcher | None = None,
         sleep: "callable" = time.sleep,
+        repo_files: Callable | None = None,
     ) -> None:
         self.registry = registry
         self.settings = settings
         self.launcher = launcher or VllmLauncher()
         self._sleep = sleep
+        # Which files a hub repository holds (#302); None asks the hub cache,
+        # then the hub. Tests pass their own.
+        self._repo_files = repo_files
         # insertion/use order == LRU order (front = least recently used)
         self._resident: "OrderedDict[str, _Resident]" = OrderedDict()
         self._ports = _PortPool(settings.vllm_port_base)
@@ -773,6 +810,12 @@ class ModelManager:
             logger.warning("vLLM {} unhealthy; relaunching", model_id)
             self._drop(model_id)
 
+        # Before anything is evicted for it: a launch that cannot work should
+        # not first take the card from models that do (#302).
+        problem = unmerged_adapter(spec, self.settings, files_of=self._repo_files)
+        if problem is not None:
+            logger.error("vLLM {}: {}", model_id, problem)
+            raise ManagerError(problem)
         evicted = self._make_room_for(spec)
         if evicted:
             self._await_room(spec, evicted)
