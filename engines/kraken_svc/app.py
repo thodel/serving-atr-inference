@@ -41,10 +41,13 @@ from kraken import blla, rpred
 from loguru import logger
 from PIL import Image
 
-from atr_serving.contracts import Line, RecognitionResult, Region, SegmentResponse
+from atr_serving.contracts import (
+    DecoderLm, DecoderLmUsed, Line, RecognitionResult, Region, SegmentResponse,
+)
 from atr_serving.kraken_loader import load_recognition_model, resolve_weights
 
 from . import regions as region_detect
+from .lm.decoder import LmDecoder
 
 KRAKEN_VERSION = _pkg_version("kraken")
 DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -237,18 +240,31 @@ def _run_recognition(net, img, seg):
     return list(rpred.rpred(net, img, seg))
 
 
-def _recognize_one(model_id: str, img: "Image.Image", given=None):
+def _recognize_one(model_id: str, img: "Image.Image", given=None,
+                   decoder_lm: DecoderLm | None = None):
     """Thread-safe single-page recognition: model load + segmentation + recognition,
     all under one lock. Holds :data:`_model_lock` from the model check to the end
     of inference, so a request never runs on a model another request just loaded.
 
     ``given`` is a segmentation the caller brought (see :func:`_given_segmentation`);
-    then blla does not run and the lines are read as drawn."""
+    then blla does not run and the lines are read as drawn.
+
+    ``decoder_lm`` puts a character language model into the decoder for this page
+    (#309). The net is shared between requests, so kraken's own decoder goes back
+    in before the lock is released, whatever happens. The search runs on the CPU
+    inside the lock."""
     with _model_lock:
         net = _load(model_id)
+        if decoder_lm is None:
+            seg = given if given is not None else _run_segmentation(img)
+            return seg, _run_recognition(net, img, seg)
+        decoder = LmDecoder(decoder_lm, net.codec)   # refuses before any GPU work
         seg = given if given is not None else _run_segmentation(img)
-        records = _run_recognition(net, img, seg)
-    return seg, records
+        own, net.decoder = net.decoder, decoder
+        try:
+            return seg, _run_recognition(net, img, seg)
+        finally:
+            net.decoder = own
 
 
 def _given_segmentation(lines: list[Line], img: "Image.Image"):
@@ -484,14 +500,16 @@ async def recognize(
     image: UploadFile = File(...),
     model: str = Form(...),
     lines: str | None = Form(default=None),  # the caller's lines: read on them, no blla
+    decoder_lm: str | None = Form(default=None),  # contracts.DecoderLm as JSON (#309)
 ):
     try:
-        return await _recognize(image, model, lines)
+        return await _recognize(image, model, lines, decoder_lm)
     finally:
         await run_in_threadpool(_release_cuda_cache)  # #158, as in /segment
 
 
-async def _recognize(image: UploadFile, model: str, lines: str | None) -> RecognitionResult:
+async def _recognize(image: UploadFile, model: str, lines: str | None,
+                     decoder_lm: str | None = None) -> RecognitionResult:
     t0 = time.perf_counter()
     img = _read_image(await image.read())
     given_lines: list[Line] = []
@@ -501,11 +519,18 @@ async def _recognize(image: UploadFile, model: str, lines: str | None) -> Recogn
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=f"invalid lines JSON: {exc}") from exc
     given = _given_segmentation(given_lines, img) if given_lines else None
+    lm: DecoderLm | None = None
+    if decoder_lm:
+        try:
+            lm = DecoderLm.model_validate_json(decoder_lm)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"invalid decoder_lm: {exc}") from exc
     # Off the event loop (#111): the loop stays free for other requests and
     # /health while the model loads and the GPU works.
     try:
         args = (model, img) if given is None else (model, img, given)
-        seg, records = await run_in_threadpool(_recognize_one, *args)
+        seg, records = await run_in_threadpool(_recognize_one, *args,
+                                               **({"decoder_lm": lm} if lm else {}))
     except HTTPException:
         raise  # _load's own answers (unknown model, ...) keep their status
     except Exception as exc:  # noqa: BLE001
@@ -539,6 +564,7 @@ async def _recognize(image: UploadFile, model: str, lines: str | None) -> Recogn
         confidence=(sum(confs) / len(confs)) if confs else None,
         timing_ms=int((time.perf_counter() - t0) * 1000),
         segmented_by="given" if given_lines else "kraken-blla", version=KRAKEN_VERSION,
+        decoder_lm=DecoderLmUsed.of(lm) if lm else None,
     )
 
 
@@ -548,8 +574,9 @@ async def ocr(
     model: str = Form(...),
     seg_mode: str = Form(default="baseline"),
     lines: str | None = Form(default=None),
+    decoder_lm: str | None = Form(default=None),
 ):
-    return await recognize(image=image, model=model, lines=lines)
+    return await recognize(image=image, model=model, lines=lines, decoder_lm=decoder_lm)
 
 
 if __name__ == "__main__":

@@ -1007,6 +1007,18 @@ models:
       - https://huggingface.co/datasets/dh-unibe/image-text_bullinger-autoren
       - https://huggingface.co/datasets/dh-unibe/image-text_koenigsfelden-charters-post-1500
       - https://huggingface.co/datasets/dh-unibe/image-text_aaeb-xiv-xvii
+    # Off unless a request says decoder=lm (#309). The text is this model's own
+    # training transcriptions without the pages that overlap with its validation
+    # or test part; order, alpha, beta and beam were set on validation pages
+    # (agentic_historian#962). They hold for this recogniser only.
+    decoder_lm:
+      sources:
+        - path: /mnt/wbkolleg_dh_1/Textrecognition_Training/decoder_lm/kraken-medieval-finetune-vs-scratch-02-r1-04da08b11c69/text.lm
+          sha256: e9801587969c8cbb90d24bf2eb25ba4704f1cf85f08f660e88a08818577c080c
+          order: 8
+      alpha: 0.4
+      beta: 1.5
+      beam: 64
 
   - id: ladder-med-qwen35-9b-v2
     engine: vllm

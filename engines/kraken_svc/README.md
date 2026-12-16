@@ -70,6 +70,59 @@ systemctl --user enable --now atr-kraken
 | `POST` | `/recognize` | multipart image + `model` param → `RecognitionResult` |
 | `POST` | `/ocr` | same as `/recognize` (legacy alias) |
 
+## Reading with a language model (`decoder=lm`)
+
+A kraken model can be read with a character language model in its decoder (#309).
+It is **off unless a request asks for it**:
+
+```bash
+curl -H "X-API-Key: $ATR_API_KEY" -F image=@page.jpg \
+  -F model=kraken-medieval-finetune-vs-scratch-02-r1-04da08b11c69 -F decoder=lm \
+  http://localhost:8200/recognize
+```
+
+Without the field the engine decodes with kraken's own decoder, and the answer is the
+one it always was. With it, the answer carries `decoder_lm`: the checksum of the language
+model and the settings it was read with. A model without a registered language model is a
+422, and one whose file is missing or changed is an engine error; neither falls back to
+an ordinary reading. `GET /models` shows which models have one.
+
+### What it does
+
+The decoder looks for the text with the highest
+`log P(image) + alpha · log P(text) + beta · length`, where `P(text)` is a character
+n-gram over the model's own training transcriptions. Cuts and confidences come from the
+image alone, by aligning the finished text to it.
+
+### What to know before using it
+
+MEASURED
+
+- **It changes what is on the page.** Where the hand is unclear it writes what is usual
+  in its text. Most such changes are right, some replace a correct unusual spelling by a
+  common one. For work on spelling, or where every letter has to be the scribe's, read
+  without it.
+- **`confidence` is not comparable** between the two readings. It stays the recogniser's
+  own probability, so a letter written against the image has a low value, and the mean
+  falls although the text is better.
+- It is made for **one recogniser**: its alphabet, its text, its weights. The engine
+  refuses a file made for another model.
+- It holds for text like its training text. The gain was measured on German hands of the
+  14th to 17th centuries; on other languages it has not been measured.
+
+### Giving a model a language model
+
+1. `scripts/make_decoder_lm.py` turns the model's training lines into the file. Leave out
+   everything you validate or test on. **The file contains those lines**: put it where
+   they may be read.
+2. Set `alpha`, `beta`, `beam` and the order on validation pages. Two files can be mixed
+   (`weight`), for instance the training lines and edited sources.
+3. Add `decoder_lm` to the model in `config/models.yaml`, with the sha256.
+
+The decoder is C++ (`lm/ctc_lm.cpp`), compiled by `scripts/build_kraken_decoder.sh`;
+`make_venvs.sh kraken` runs that too. After a change to the source: build, then restart
+`atr-kraken`.
+
 ## Compatibility
 
 `POST /ocr` is provided for backward compatibility with

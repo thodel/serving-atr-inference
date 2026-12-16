@@ -81,6 +81,9 @@ fi
 if wanted kraken; then
   new_venv kraken
   "${VENVS}/kraken/bin/pip" install -r "${ROOT}/engines/kraken_svc/requirements.txt"
+  # Only readings with decoder=lm need it (#309); without g++ the engine still serves.
+  bash "${ROOT}/scripts/build_kraken_decoder.sh" \
+    || echo "WARNING: the language-model decoder was not built; decoder=lm will fail" >&2
 fi
 
 if wanted party; then
