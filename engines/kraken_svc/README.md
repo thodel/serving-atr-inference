@@ -96,19 +96,32 @@ image alone, by aligning the finished text to it.
 
 ### What to know before using it
 
-MEASURED
+For `kraken-medieval-finetune-vs-scratch-02-r1-04da08b11c69`, character error rate on
+given lines, against the ground truth:
 
-- **It changes what is on the page.** Where the hand is unclear it writes what is usual
-  in its text. Most such changes are right, some replace a correct unusual spelling by a
-  common one. For work on spelling, or where every letter has to be the scribe's, read
-  without it.
+| | without | with |
+|---|---|---|
+| german-medieval-v1, test part (694 pages) | 0.198 | 0.151 |
+| – German (149 documents) | 0.189 | 0.150 |
+| – French (36 documents) | 0.187 | 0.129 |
+| – Latin (15 documents) | 0.240 | 0.182 |
+| St. Gallen missives, against the edition (250 letters) | 0.144 | 0.113 |
+
+It costs about 30 ms of CPU per line, so 0.7 s for a page of 24 lines, during which the
+engine reads nothing else. The first reading after a start also loads the language model:
+about 4 s and 0.5 GB of RAM, no VRAM.
+
+- **It also spoils words.** On the test part, 6.6 % of the words the plain reading had
+  right were wrong afterwards, against 6.5 times as many put right. Where the hand is
+  unclear it writes what is usual in its text. For work on spelling, or where every
+  letter has to be the scribe's, read without it.
 - **`confidence` is not comparable** between the two readings. It stays the recogniser's
   own probability, so a letter written against the image has a low value, and the mean
-  falls although the text is better.
+  falls (0.80 to 0.74 on the test part) although the text is better.
 - It is made for **one recogniser**: its alphabet, its text, its weights. The engine
   refuses a file made for another model.
-- It holds for text like its training text. The gain was measured on German hands of the
-  14th to 17th centuries; on other languages it has not been measured.
+- The gain was measured on hands of the 14th to 17th centuries that resemble the training
+  text. For anything else, measure first.
 
 ### Giving a model a language model
 
