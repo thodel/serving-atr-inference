@@ -19,6 +19,7 @@ import httpx
 from loguru import logger
 
 from atr_serving.api.schemas import Line, RecognitionResult, SegmentResponse
+from atr_serving.contracts import DecoderLm, DecoderLmUsed
 
 
 class EngineError(Exception):
@@ -98,16 +99,26 @@ class KrakenEngineClient:
         content_type: str,
         model: str,
         lines: list[Line] | None = None,
+        decoder_lm: DecoderLm | None = None,
     ) -> RecognitionResult:
         form: dict[str, str] = {"model": model}
         if lines is not None:
             form["lines"] = json.dumps([ln.model_dump() for ln in lines])
+        if decoder_lm is not None:
+            form["decoder_lm"] = decoder_lm.model_dump_json()
         data = await self._apost(
             "/recognize",
             files={"image": (filename, image, content_type)},
             data=form,
         )
-        return RecognitionResult(**data)
+        result = RecognitionResult(**data)
+        if decoder_lm is not None and result.decoder_lm != DecoderLmUsed.of(decoder_lm):
+            # An engine from before #309 ignores a form field it does not know and
+            # answers with an ordinary reading. That must not pass for this one.
+            raise EngineError(
+                "the kraken engine answered without the language model it was asked to use: "
+                "it runs older code than this gateway (restart atr-kraken)")
+        return result
 
 
 def get_kraken_client(settings) -> KrakenEngineClient:

@@ -46,6 +46,7 @@ from atr_serving.api.schemas import (
 from atr_serving.clients import EngineError, get_engine_client, get_kraken_client, get_vllm_client
 from atr_serving.image_io import validate_format
 from atr_serving.config import Settings
+from atr_serving.contracts import DecoderLm
 from atr_serving.manager import (GpuBusyError, ManagerError, served_hf_revision, vllm_pids,
                                  vram_budget)
 from atr_serving.pipeline import (
@@ -1049,6 +1050,35 @@ def _wants_second_opinion(value: str | None) -> bool:
     )
 
 
+#: What the ``decoder`` form field accepts (#309).
+DECODERS = ("greedy", "lm")
+
+_DECODER_FIELD = (
+    "'lm' to have a kraken model read with the character language model registered "
+    "for it (decoder_lm in GET /models); off unless asked (#309)")
+
+
+def _decoder_lm(value: str | None, model: str, engine: str, spec: ModelSpec | None) -> DecoderLm | None:
+    """The language model this request asked to be read with, or None.
+
+    Off unless asked. A model without one is a 422 and never a reading without:
+    a caller who asked would otherwise take the one for the other.
+    """
+    name = (value or "").strip().lower()
+    if name in ("", "greedy"):
+        return None
+    if name not in DECODERS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"decoder={value!r}: the gateway offers {', '.join(DECODERS)} (or leave it out)")
+    if engine != "kraken" or spec is None or spec.decoder_lm is None:
+        raise HTTPException(
+            status_code=422,
+            detail=(f"decoder=lm: no language model is registered for {model!r}. Models that have "
+                    "one carry decoder_lm in GET /models."))
+    return spec.decoder_lm
+
+
 async def _party_second_opinion(request: Request, engine: str, raw: bytes,
                                 filename: str, ctype: str,
                                 wanted: bool = False) -> SecondOpinion | None:
@@ -1124,9 +1154,11 @@ async def recognize(
     second_opinion: str | None = Form(
         None, description="'party' to have party read the same image alongside; "
                           "off unless asked (#265)"),
+    decoder: str | None = Form(None, description=_DECODER_FIELD),
 ) -> RecognitionResult:
     wanted = _wants_second_opinion(second_opinion)
     engine, spec = _resolve_spec_strict(request, model)   # 404 on an unrunnable id (#21)
+    decoder_lm = _decoder_lm(decoder, model, engine, spec)
     _count(request, model)
     raw = await image.read()
     filename = image.filename or "image"
@@ -1168,7 +1200,8 @@ async def recognize(
         # kraken & party segment internally → one engine call.
         if engine == "kraken":
             res = await _kraken_client(request).recognize(
-                raw, filename, ctype, model=kraken_ref, lines=given
+                raw, filename, ctype, model=kraken_ref, lines=given,
+                **({"decoder_lm": decoder_lm} if decoder_lm else {}),
             )
             res.model = model  # echo the id the caller requested
             return await _with_second_opinion(res)
@@ -1251,6 +1284,7 @@ async def ocr(
     second_opinion: str | None = Form(
         None, description="'party' to have party read the same image alongside; "
                           "off unless asked (#265)"),
+    decoder: str | None = Form(None, description=_DECODER_FIELD),
 ) -> OcrResponse:
     """Page-level convenience for agentic_historian's ``KrakenHTTPClient``,
     projected down to the minimal ``{text, confidence, model, version}`` shape.
@@ -1268,6 +1302,7 @@ async def ocr(
     """
     wanted = _wants_second_opinion(second_opinion)
     engine, spec = _resolve_spec_strict(request, model)   # 404 on an unrunnable id (#21)
+    decoder_lm = _decoder_lm(decoder, model, engine, spec)
     _count(request, model)
     raw = await image.read()
     filename = image.filename or "image"
@@ -1285,6 +1320,7 @@ async def ocr(
             kraken_ref = _kraken_ref(spec, model)
             result = await _kraken_client(request).recognize(
                 raw, filename, ctype, model=kraken_ref, lines=None,
+                **({"decoder_lm": decoder_lm} if decoder_lm else {}),
             )
         elif engine == "trocr":
             trocr_ref = (spec.local_path or spec.hf_repo or spec.id) if spec else model
@@ -1304,7 +1340,7 @@ async def ocr(
     return OcrResponse(
         text=result.text, confidence=result.confidence or 0.0,
         model=model, version=result.version, lines=len(result.lines),
-        second_opinion=second,
+        decoder_lm=result.decoder_lm, second_opinion=second,
     )
 
 

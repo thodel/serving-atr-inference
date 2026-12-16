@@ -8,7 +8,7 @@ pydantic on the path (via PYTHONPATH=…/src). The gateway re-exports these from
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class Line(BaseModel):
@@ -48,6 +48,60 @@ class SegmentResponse(BaseModel):
     #: computes one and this pipeline threw it away; a segmenter that offers none
     #: leaves this empty and the caller falls back to region order.
     reading_order: list[int] = Field(default_factory=list)
+
+
+class DecoderLmSource(BaseModel):
+    """One character language model for kraken's decoder (#309)."""
+
+    #: On the host that runs the kraken engine. See ``kraken_svc/lm/textfile.py``.
+    path: str
+    #: Of the file. The engine refuses one that differs, and a reading names it:
+    #: the model's id says nothing about the language model it was read with.
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    #: n of the n-gram.
+    order: int = Field(ge=1, le=14)
+    #: This model's share when two are mixed; the shares add up to 1.
+    weight: float = Field(default=1.0, gt=0, le=1)
+
+
+class DecoderLm(BaseModel):
+    """How a kraken model is read with a language model (#309).
+
+    A property of the recogniser, set on validation pages once: another kraken
+    model needs its own text, weights and beam. Never defaults, for that reason.
+    """
+
+    sources: list[DecoderLmSource] = Field(min_length=1, max_length=2)
+    #: Weight of log P(text) against log P(image).
+    alpha: float = Field(gt=0)
+    #: Added per character; without it a language model shortens the line.
+    beta: float
+    beam: int = Field(ge=1, le=1024)
+
+    @model_validator(mode="after")
+    def _shares_add_up(self) -> DecoderLm:
+        total = sum(s.weight for s in self.sources)
+        if abs(total - 1) > 1e-6:
+            raise ValueError(f"the weights of the sources add up to {total:g}, not 1")
+        return self
+
+
+class DecoderLmUsed(BaseModel):
+    """What a reading was decoded with. Two readings of one model on one page
+    differ when one of them used a language model, and nothing else says so."""
+
+    #: sha256 of the files, in the order of the registry entry.
+    sha256: list[str]
+    order: list[int]
+    weight: list[float]
+    alpha: float
+    beta: float
+    beam: int
+
+    @classmethod
+    def of(cls, lm: DecoderLm) -> DecoderLmUsed:
+        return cls(sha256=[s.sha256 for s in lm.sources], order=[s.order for s in lm.sources],
+                   weight=[s.weight for s in lm.sources], alpha=lm.alpha, beta=lm.beta, beam=lm.beam)
 
 
 class SecondOpinion(BaseModel):
@@ -105,6 +159,10 @@ class RecognitionResult(BaseModel):
     #: the segmented lines in it and the lines its reading came back with, and
     #: the strips where the two differ. None for every other reading.
     strips: dict | None = None
+    #: Set when the text was decoded with a language model (#309). None: it was
+    #: not, which is the ordinary case. ``confidence`` is then not comparable
+    #: with a reading without one (``kraken_svc/lm/decoder.py``).
+    decoder_lm: DecoderLmUsed | None = None
     #: Party runs on every image (config/models.yaml), so every result can carry
     #: its reading alongside the requested engine's. None when the second opinion
     #: is switched off, or when party *is* the requested engine.
@@ -126,6 +184,8 @@ class OcrResponse(BaseModel):
     model: str
     version: str
     lines: int = 0
+    #: See RecognitionResult.decoder_lm. Absent from the response unless set.
+    decoder_lm: DecoderLmUsed | None = None
     #: See RecognitionResult.second_opinion. KrakenResult maps fields explicitly,
     #: so the extra key is ignored by existing clients.
     second_opinion: SecondOpinion | None = None

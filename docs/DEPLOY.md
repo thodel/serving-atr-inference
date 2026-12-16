@@ -479,6 +479,10 @@ systemctl --user restart atr-gateway
   ([INFRASTRUCTURE.md § Where a model is registered](INFRASTRUCTURE.md#where-a-model-is-registered)).
 - **Engines** are restarted individually:
   `systemctl --user restart atr-kraken` (or `atr-trocr`, `atr-party`).
+- **The language-model decoder of kraken (#309)** is compiled code. After a pull that
+  changes `engines/kraken_svc/lm/ctc_lm.cpp`, run `bash scripts/build_kraken_decoder.sh`
+  and restart `atr-kraken`. Until then `decoder=lm` answers with an error that says so;
+  everything else is served as before.
 - **A changed unit file**: run `bash scripts/install_user_units.sh`, then
   `systemctl --user restart` that unit. The script copies the units and reloads
   systemd, but it only starts units that are stopped, so a running service keeps the

@@ -15,6 +15,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from atr_serving.contracts import DecoderLm
 from atr_serving.weights import WeightsDigest
 
 Engine = Literal["vllm", "trocr", "kraken", "party"]
@@ -221,6 +222,10 @@ class ModelSpec(BaseModel):
     #: ~70 MB/s, then torch.compile and CUDA graphs. Raising the global value
     #: for one model would make every other failed start wait as long.
     startup_timeout_s: int | None = Field(default=None, gt=0)
+    #: kraken only: the language model this recogniser may be decoded with (#309).
+    #: Declaring it changes nothing by itself; a request has to ask for it with
+    #: ``decoder=lm``. None = this model has none.
+    decoder_lm: DecoderLm | None = None
     #: The weights' own identity, measured on the box that serves them (#200).
     #: ``zenodo_id`` carries a version; ``hf_repo`` and ``local_path`` do not, so
     #: without this a published reading can say nothing checkable about the
@@ -251,6 +256,12 @@ class ModelSpec(BaseModel):
             raise ValueError(
                 f"model '{self.id}': needs one of hf_repo, zenodo_id or local_path"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _check_decoder_lm(self) -> ModelSpec:
+        if self.decoder_lm is not None and self.engine != "kraken":
+            raise ValueError(f"model '{self.id}': decoder_lm is only served for engine kraken")
         return self
 
     @model_validator(mode="after")
